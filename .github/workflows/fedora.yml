@@ -16,7 +16,7 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Install development tools
-        run: dnf -y install tar gzip git gcc gcc-c++ cargo rust rustfmt clippy pkgconf-pkg-config rpm-build xorg-x11-server-Xvfb /usr/bin/xwininfo /usr/bin/xdpyinfo mesa-dri-drivers mesa-libEGL mesa-libGL libxkbcommon-x11 xdg-utils
+        run: dnf -y install tar gzip git gcc gcc-c++ cargo rust rustfmt clippy pkgconf-pkg-config rpm-build xorg-x11-server-Xvfb /usr/bin/xwininfo /usr/bin/xdpyinfo mesa-dri-drivers mesa-libEGL mesa-libGL libxkbcommon-x11 libX11 libXcursor libXi libXrandr xdg-utils
       - uses: actions/checkout@v4
       - name: Check format, lint and test
         run: |
