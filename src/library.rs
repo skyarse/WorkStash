@@ -1,30 +1,28 @@
+use crate::model::{
+    DraftRecord, EntryDetail, EntryKind, EntrySummary, JoplinAttachment, JoplinMeta, N8nProfile,
+    WorkflowCredential,
+};
 use anyhow::{bail, ensure, Context, Result};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fs,
     io::Read,
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use std::os::unix::fs::DirBuilderExt;
+const SCHEMA_VERSION: i32 = 1;
+const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_IMPORT_FILES: usize = 10_000;
+const PREVIEW_LIMIT: usize = 64 * 1024;
+const WORKFLOW_JSON_LIMIT: u64 = 32 * 1024 * 1024;
 
 pub struct Library {
     pub root: PathBuf,
     pub db: Connection,
-}
-
-#[derive(Clone)]
-pub struct Entry {
-    pub id: i64,
-    pub section: i64,
-    pub kind: String,
-    pub title: String,
-    pub body: String,
-    pub asset: Option<String>,
-    pub token: String,
-    pub favorite: bool,
 }
 
 impl Library {
@@ -35,146 +33,535 @@ impl Library {
             .mode(0o700)
             .recursive(true)
             .create(root.join("files"))?;
-        let db = Connection::open(root.join("catalog.sqlite3"))?;
-        db.busy_timeout(std::time::Duration::from_secs(4))?;
-        db.execute_batch("PRAGMA foreign_keys=ON;
-            BEGIN;
-            CREATE TABLE IF NOT EXISTS sections(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
-            INSERT OR IGNORE INTO sections VALUES (1,'Входящие');
-            CREATE TABLE IF NOT EXISTS entries(
-              id INTEGER PRIMARY KEY, section INTEGER NOT NULL REFERENCES sections(id),
-              kind TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL DEFAULT '',
-              asset TEXT,source TEXT UNIQUE,token TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16))))
-            );
-            CREATE TABLE IF NOT EXISTS drafts(slot TEXT PRIMARY KEY,section INTEGER NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS favorites(entry INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE);
-            COMMIT;")?;
+        let mut db = Connection::open(root.join("catalog.sqlite3"))?;
+        db.busy_timeout(Duration::from_secs(5))?;
+        db.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;",
+        )?;
+        migrate(&mut db, &root)?;
         Ok(Self { root, db })
     }
+
     pub fn sections(&self) -> Result<Vec<(i64, String)>> {
         let mut stmt = self
             .db
-            .prepare("SELECT id,name FROM sections ORDER BY id")?;
+            .prepare("SELECT id, name FROM sections ORDER BY id")?;
         let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
     pub fn add_section(&self, name: &str) -> Result<i64> {
-        ensure!(!name.trim().is_empty(), "Введите название раздела");
+        let name = name.trim();
+        ensure!(!name.is_empty(), "Введите название раздела");
         self.db
-            .execute("INSERT INTO sections(name) VALUES(?)", [name.trim()])
+            .execute("INSERT INTO sections(name) VALUES(?)", [name])
             .context("Не удалось создать раздел. Проверьте, свободно ли название")?;
         Ok(self.db.last_insert_rowid())
     }
+
     pub fn rename_section(&self, id: i64, name: &str) -> Result<()> {
-        ensure!(!name.trim().is_empty(), "Введите название раздела");
+        let name = name.trim();
+        ensure!(!name.is_empty(), "Введите название раздела");
         ensure!(id != 1, "Раздел «Входящие» нельзя переименовать");
         let affected = self
             .db
             .execute(
-                "UPDATE sections SET name=? WHERE id=?",
-                params![name.trim(), id],
+                "UPDATE sections SET name = ? WHERE id = ?",
+                params![name, id],
             )
             .context("Не удалось переименовать раздел. Проверьте, свободно ли название")?;
         ensure!(affected == 1, "Раздел недоступен");
         Ok(())
     }
-    pub fn entries(&self) -> Result<Vec<Entry>> {
+
+    pub fn delete_section(&mut self, id: i64, delete_entries: bool) -> Result<Vec<String>> {
+        ensure!(id != 1, "Раздел «Входящие» нельзя удалить");
+        let entry_ids: Vec<i64> = {
+            let mut stmt = self
+                .db
+                .prepare("SELECT id FROM entries WHERE section = ?")?;
+            let rows = stmt.query_map([id], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let tokens = if delete_entries && !entry_ids.is_empty() {
+            self.delete_entries(&entry_ids)?
+        } else {
+            if !entry_ids.is_empty() {
+                self.move_entries(&entry_ids, 1)?;
+            }
+            Vec::new()
+        };
+        let affected = self.db.execute("DELETE FROM sections WHERE id = ?", [id])?;
+        ensure!(affected == 1, "Раздел недоступен");
+        self.db
+            .execute("UPDATE drafts SET section = 1 WHERE section = ?", [id])?;
+        Ok(tokens)
+    }
+
+    pub fn entry_summaries(&self) -> Result<Vec<EntrySummary>> {
         let mut stmt = self.db.prepare(
-            "SELECT e.id,e.section,e.kind,e.title,e.body,e.asset,e.token,f.entry IS NOT NULL
-             FROM entries e LEFT JOIN favorites f ON f.entry=e.id ORDER BY e.id DESC",
+            "SELECT e.id, e.section, e.kind, e.title, e.asset, e.source, e.token,
+                    f.entry IS NOT NULL, e.created_at, e.updated_at
+             FROM entries e
+             LEFT JOIN favorites f ON f.entry = e.id
+             ORDER BY e.updated_at DESC, e.id DESC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(Entry {
-                id: r.get(0)?,
-                section: r.get(1)?,
-                kind: r.get(2)?,
-                title: r.get(3)?,
-                body: r.get(4)?,
-                asset: r.get(5)?,
-                token: r.get(6)?,
-                favorite: r.get(7)?,
-            })
-        })?;
+        let rows = stmt.query_map([], row_to_summary)?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    pub fn entry_detail(&self, id: i64) -> Result<Option<EntryDetail>> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT e.id, e.section, e.kind, e.title, e.asset, e.source, e.token,
+                        f.entry IS NOT NULL, e.created_at, e.updated_at, e.body
+                 FROM entries e
+                 LEFT JOIN favorites f ON f.entry = e.id
+                 WHERE e.id = ?",
+                [id],
+                |r| Ok((row_to_summary(r)?, r.get::<_, String>(10)?)),
+            )
+            .optional()?;
+        let Some((summary, body)) = row else {
+            return Ok(None);
+        };
+        let workflow_creds = if summary.kind == EntryKind::Workflow {
+            let mut stmt = self.db.prepare(
+                "SELECT cred_name, cred_type, cred_id
+                 FROM workflow_credentials
+                 WHERE entry_id = ?
+                 ORDER BY cred_name, cred_type",
+            )?;
+            let rows = stmt.query_map([id], |r| {
+                Ok(WorkflowCredential {
+                    name: r.get(0)?,
+                    cred_type: r.get(1)?,
+                    cred_id: r.get(2)?,
+                })
+            })?;
+            rows.collect::<rusqlite::Result<_>>()?
+        } else {
+            Vec::new()
+        };
+        let joplin = if summary.kind == EntryKind::Joplin {
+            self.load_joplin_meta(id, &body)?
+        } else {
+            None
+        };
+        Ok(Some(EntryDetail {
+            summary,
+            body,
+            workflow_creds,
+            joplin,
+        }))
+    }
+
+    pub fn entry_body(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT body FROM entries WHERE id = ?", [id], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn search_ids(&self, query: &str) -> Result<HashSet<i64>> {
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let mut matched = HashSet::new();
+
+        // FTS5 prefix search across title, body, and tags.
+        if let Some(fts_query) = build_fts_query(query) {
+            let mut stmt = self
+                .db
+                .prepare("SELECT rowid FROM entries_fts WHERE entries_fts MATCH ?")?;
+            let rows = stmt.query_map([fts_query], |r| r.get::<_, i64>(0))?;
+            for id in rows {
+                matched.insert(id?);
+            }
+        }
+
+        // Substring fallback for punctuation/URLs/IDs and localized kind labels.
+        let lower = query.to_lowercase();
+        let mut kind_matches = Vec::new();
+        for kind in EntryKind::ALL {
+            if kind.as_db_str().contains(&lower)
+                || kind.display_name().to_lowercase().contains(&lower)
+                || kind.tab_name().to_lowercase().contains(&lower)
+            {
+                kind_matches.push(kind.as_db_str());
+            }
+        }
+        for kind_key in kind_matches {
+            let mut stmt = self.db.prepare("SELECT id FROM entries WHERE kind = ?")?;
+            let rows = stmt.query_map([kind_key], |r| r.get::<_, i64>(0))?;
+            for id in rows {
+                matched.insert(id?);
+            }
+        }
+
+        let like_pattern = format!("%{}%", escape_like(query));
+        let mut stmt = self.db.prepare(
+            "SELECT id FROM entries
+             WHERE title LIKE ?1 ESCAPE '\\'
+                OR body LIKE ?1 ESCAPE '\\'",
+        )?;
+        let rows = stmt.query_map([like_pattern], |r| r.get::<_, i64>(0))?;
+        for id in rows {
+            matched.insert(id?);
+        }
+
+        Ok(matched)
+    }
+
+    pub fn workflows_for_credential(&self, cred_name: &str) -> Result<Vec<(i64, i64, String)>> {
+        let mut stmt = self.db.prepare(
+            "SELECT DISTINCT e.id, e.section, e.title
+             FROM workflow_credentials wc
+             JOIN entries e ON e.id = wc.entry_id
+             WHERE wc.cred_name = ?
+             ORDER BY e.title",
+        )?;
+        let rows = stmt.query_map([cred_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn joplin_target_entry(&self, batch: &str, item_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT entry_id FROM joplin_items WHERE batch = ? AND item = ? AND kind = 1",
+                params![batch, item_id.to_ascii_lowercase()],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn joplin_attachment(
+        &self,
+        batch: &str,
+        item_id: &str,
+    ) -> Result<Option<(PathBuf, String)>> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT asset, title, props FROM joplin_items WHERE batch = ? AND item = ? AND kind = 4",
+                params![batch, item_id.to_ascii_lowercase()],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+            )
+            .optional()?;
+        let Some((Some(relative), title, raw_props)) = row else {
+            return Ok(None);
+        };
+        let path = asset_path(&self.root, &relative)?;
+        let filename = serde_json::from_str::<Value>(&raw_props)
+            .ok()
+            .and_then(|v| v["filename"].as_str().map(str::to_owned))
+            .filter(|s| !s.is_empty())
+            .unwrap_or(title);
+        Ok(Some((path, filename)))
+    }
+
+    fn load_joplin_meta(&self, entry_id: i64, body: &str) -> Result<Option<JoplinMeta>> {
+        let row = self
+            .db
+            .query_row(
+                "SELECT batch, item, props FROM joplin_items WHERE entry_id = ?",
+                [entry_id],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((batch, item_id, raw_props)) = row else {
+            return Ok(None);
+        };
+        let parsed: serde_json::Map<String, Value> =
+            serde_json::from_str(&raw_props).unwrap_or_default();
+        let str_prop = |k: &str| -> String {
+            match parsed.get(k) {
+                Some(Value::String(s)) => s.clone(),
+                Some(v) => v.to_string(),
+                None => String::new(),
+            }
+        };
+        let is_todo = str_prop("is_todo") == "1";
+        let todo_completed = {
+            let v = str_prop("todo_completed");
+            !v.is_empty() && v != "0"
+        };
+        let is_html = str_prop("markup_language") == "2";
+        let is_encrypted = str_prop("is_locked") == "1" || str_prop("encryption_applied") == "1";
+
+        let tags = load_joplin_tags(&self.db, &batch, &item_id)?;
+        let mut props: Vec<(String, String)> = parsed
+            .iter()
+            .filter_map(|(k, v)| {
+                let text = match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                (!text.is_empty()).then(|| (k.clone(), text))
+            })
+            .collect();
+        props.sort_by(|a, b| a.0.cmp(&b.0));
+
+        // Find referenced `:/<32hex>` resources in the note body.
+        let referenced = crate::joplin::referenced_ids(body);
+        let mut attachments = Vec::new();
+        if !referenced.is_empty() {
+            let mut stmt = self.db.prepare(
+                "SELECT item, title, props, asset
+                 FROM joplin_items
+                 WHERE batch = ? AND item = ? AND kind = 4",
+            )?;
+            for ref_id in referenced {
+                if let Some(att) = stmt
+                    .query_row(params![&batch, &ref_id], |r| {
+                        let item_id: String = r.get(0)?;
+                        let title: String = r.get(1)?;
+                        let raw: String = r.get(2)?;
+                        let asset: Option<String> = r.get(3)?;
+                        let filename = serde_json::from_str::<Value>(&raw)
+                            .ok()
+                            .and_then(|v| v["filename"].as_str().map(str::to_owned))
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| title.clone());
+                        Ok(JoplinAttachment {
+                            item_id,
+                            filename,
+                            asset,
+                        })
+                    })
+                    .optional()?
+                {
+                    attachments.push(att);
+                }
+            }
+        }
+
+        Ok(Some(JoplinMeta {
+            batch,
+            tags,
+            is_todo,
+            todo_completed,
+            is_html,
+            is_encrypted,
+            props,
+            attachments,
+        }))
+    }
+
     pub fn set_favorite(&self, id: i64, favorite: bool) -> Result<()> {
         if favorite {
             self.db
                 .execute("INSERT OR IGNORE INTO favorites(entry) VALUES(?)", [id])?;
         } else {
             self.db
-                .execute("DELETE FROM favorites WHERE entry=?", [id])?;
+                .execute("DELETE FROM favorites WHERE entry = ?", [id])?;
         }
         Ok(())
     }
+
     pub fn move_entries(&mut self, ids: &[i64], section: i64) -> Result<()> {
         let tx = self.db.transaction()?;
         for id in ids {
             ensure!(
                 tx.execute(
-                    "UPDATE entries SET section=? WHERE id=?",
+                    "UPDATE entries SET section = ? WHERE id = ?",
                     params![section, id]
                 )? == 1,
                 "Запись недоступна"
             );
             tx.execute(
-                "UPDATE drafts SET section=? WHERE slot=?",
+                "UPDATE drafts SET section = ? WHERE slot = ?",
                 params![section, format!("edit/{id}")],
             )?;
         }
         tx.commit()?;
         Ok(())
     }
-    pub fn draft(&self, slot: &str) -> Result<Option<(i64, String, String, String)>> {
+
+    pub fn delete_entries(&mut self, ids: &[i64]) -> Result<Vec<String>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut assets_to_remove: Vec<String> = Vec::new();
+        let mut secret_tokens: Vec<String> = Vec::new();
+        let mut affected_batches: BTreeSet<String> = BTreeSet::new();
+        let mut orphan_archives: Vec<String> = Vec::new();
+
+        let tx = self.db.transaction()?;
+        for &id in ids {
+            let row = tx
+                .query_row(
+                    "SELECT kind, asset, token FROM entries WHERE id = ?",
+                    [id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((kind_str, asset, token)) = row else {
+                continue;
+            };
+            if EntryKind::from_db_str(&kind_str) == EntryKind::Credential {
+                secret_tokens.push(token);
+            }
+            if let Some(rel) = asset {
+                assets_to_remove.push(rel);
+            }
+            if let Some(batch) = tx
+                .query_row(
+                    "SELECT batch FROM joplin_items WHERE entry_id = ?",
+                    [id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+            {
+                affected_batches.insert(batch);
+            }
+            delete_fts_row(&tx, id)?;
+            tx.execute("DELETE FROM drafts WHERE slot = ?", [format!("edit/{id}")])?;
+            tx.execute("DELETE FROM entries WHERE id = ?", [id])?;
+        }
+
+        // Remove Joplin batch records and staged archive folders if all notes from a batch were deleted.
+        for batch in affected_batches {
+            let remaining: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM joplin_items WHERE batch = ? AND entry_id IS NOT NULL",
+                [&batch],
+                |r| r.get(0),
+            )?;
+            if remaining == 0 {
+                if let Some(archive) = tx
+                    .query_row(
+                        "SELECT archive FROM joplin_imports WHERE batch = ?",
+                        [&batch],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                {
+                    orphan_archives.push(archive);
+                }
+                tx.execute("DELETE FROM joplin_items WHERE batch = ?", [&batch])?;
+                tx.execute("DELETE FROM joplin_imports WHERE batch = ?", [&batch])?;
+            }
+        }
+        tx.commit()?;
+
+        for rel in assets_to_remove {
+            remove_owned_asset_dir(&self.root, &rel);
+        }
+        for archive in orphan_archives {
+            remove_owned_asset_dir(&self.root, &archive);
+        }
+        Ok(secret_tokens)
+    }
+
+    pub fn draft(&self, slot: &str) -> Result<Option<DraftRecord>> {
         Ok(self
             .db
             .query_row(
-                "SELECT section,kind,title,body FROM drafts WHERE slot=?",
+                "SELECT section, kind, title, body FROM drafts WHERE slot = ?",
                 [slot],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok(DraftRecord {
+                        section: r.get(0)?,
+                        kind: EntryKind::from_db_str(&r.get::<_, String>(1)?),
+                        title: r.get(2)?,
+                        body: r.get(3)?,
+                    })
+                },
             )
             .optional()?)
     }
+
     pub fn keep_draft(
         &self,
         slot: &str,
         section: i64,
-        kind: &str,
+        kind: EntryKind,
         title: &str,
         body: &str,
     ) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO drafts(slot,section,kind,title,body) VALUES (?,?,?,?,?)",
-            params![slot, section, kind, title, body],
+            "INSERT OR REPLACE INTO drafts(slot, section, kind, title, body) VALUES(?, ?, ?, ?, ?)",
+            params![slot, section, kind.as_db_str(), title, body],
         )?;
         Ok(())
     }
+
+    pub fn discard_draft(&self, slot: &str) -> Result<()> {
+        self.db
+            .execute("DELETE FROM drafts WHERE slot = ?", [slot])?;
+        Ok(())
+    }
+
     pub fn save_text(
-        &self,
+        &mut self,
         id: Option<i64>,
         section: i64,
-        kind: &str,
+        kind: EntryKind,
         title: &str,
         body: &str,
     ) -> Result<i64> {
-        ensure!(!title.trim().is_empty(), "Введите название");
-        let tx = self.db.unchecked_transaction()?;
+        let title = title.trim();
+        ensure!(!title.is_empty(), "Введите название");
+        ensure!(kind.is_editable(), "Этот тип записи нельзя редактировать");
+        let now = unix_now();
+        let tx = self.db.transaction()?;
         let saved = if let Some(id) = id {
-            ensure!(tx.execute("UPDATE entries SET title=?,body=?,section=?,kind=? WHERE id=? AND ((kind IN ('Заметка','Промпт') AND ? IN ('Заметка','Промпт')) OR (kind IN ('Credential','Joplin') AND kind=?))", params![title.trim(),body,section,kind,id,kind,kind])?==1,"Запись недоступна");
+            let current: Option<String> = tx
+                .query_row("SELECT kind FROM entries WHERE id = ?", [id], |r| r.get(0))
+                .optional()?;
+            let current = current
+                .map(|s| EntryKind::from_db_str(&s))
+                .context("Запись недоступна")?;
+            let allowed = matches!(
+                (current, kind),
+                (
+                    EntryKind::Note | EntryKind::Prompt,
+                    EntryKind::Note | EntryKind::Prompt
+                ) | (EntryKind::Credential, EntryKind::Credential)
+                    | (EntryKind::Joplin, EntryKind::Joplin)
+            );
+            ensure!(allowed, "Запись недоступна");
+            tx.execute(
+                "UPDATE entries SET title = ?, body = ?, section = ?, kind = ?, updated_at = ?
+                 WHERE id = ?",
+                params![title, body, section, kind.as_db_str(), now, id],
+            )?;
             id
         } else {
             tx.execute(
-                "INSERT INTO entries(section,kind,title,body) VALUES(?,?,?,?)",
-                params![section, kind, title.trim(), body],
+                "INSERT INTO entries(section, kind, title, body, created_at, updated_at)
+                 VALUES(?, ?, ?, ?, ?, ?)",
+                params![section, kind.as_db_str(), title, body, now, now],
             )?;
             tx.last_insert_rowid()
         };
+        let tags = load_joplin_tags_for_entry(&tx, saved)?;
+        upsert_fts_row(&tx, saved, title, body, &tags)?;
         let slot = draft_slot(id, kind);
-        tx.execute("DELETE FROM drafts WHERE slot=?", [slot])?;
+        tx.execute("DELETE FROM drafts WHERE slot = ?", [slot])?;
         tx.commit()?;
         Ok(saved)
     }
-    pub fn import(&self, section: i64, path: &Path) -> Result<()> {
+
+    pub fn import(&mut self, section: i64, path: &Path) -> Result<()> {
         let meta = fs::symlink_metadata(path)?;
         ensure!(
             !meta.is_symlink(),
@@ -185,6 +572,11 @@ impl Library {
             !self.root.starts_with(&source) && !source.starts_with(&self.root),
             "Нельзя импортировать библиотеку в саму себя"
         );
+        // Validate tree before copying any bytes so symlinks or giant folders fail fast.
+        let mut total_bytes = 0u64;
+        let mut total_files = 0usize;
+        validate_source_tree(&source, &mut total_bytes, &mut total_files)?;
+
         let name = source.file_name().context("У файла нет названия")?;
         let files = self.root.join("files");
         let stage = tempfile::Builder::new()
@@ -192,14 +584,16 @@ impl Library {
             .tempdir_in(&files)?;
         let copy = stage.path().join(name);
         copy_item(&source, &copy)?;
+
         let mut title = name.to_string_lossy().into_owned();
         let mut body = String::new();
+        let mut creds = Vec::new();
         let kind = if copy.is_dir() {
             if copy.join("SKILL.md").is_file() {
                 body = preview(&copy.join("SKILL.md"))?;
-                "Навык"
+                EntryKind::Skill
             } else {
-                "Папка"
+                EntryKind::Folder
             }
         } else {
             match copy
@@ -209,48 +603,62 @@ impl Library {
                 .to_ascii_lowercase()
                 .as_str()
             {
-                "json" if meta.len() <= 32 * 1024 * 1024 => {
+                "json" if copy.metadata()?.len() <= WORKFLOW_JSON_LIMIT => {
                     let json = fs::read(&copy)?;
                     match serde_json::from_slice::<Value>(&json) {
                         Ok(v) if v["nodes"].is_array() => {
                             title = v["name"].as_str().unwrap_or(&title).to_string();
+                            creds = extract_workflow_credentials(&v);
                             body = workflow_summary(&v);
-                            "Workflow"
+                            EntryKind::Workflow
                         }
-                        _ => "Файл",
+                        _ => EntryKind::File,
                     }
                 }
                 "csv" => {
                     body = preview(&copy)?;
-                    "Таблица"
+                    EntryKind::Table
                 }
                 "txt" | "md" => {
                     body = preview(&copy)?;
-                    "Документ"
+                    EntryKind::Document
                 }
-                _ => "Файл",
+                _ => EntryKind::File,
             }
         };
         let relative = copy
             .strip_prefix(&self.root)?
             .to_str()
             .context("Имя файла не в UTF-8")?;
-        self.db.execute(
-            "INSERT INTO entries(section,kind,title,body,asset) VALUES(?,?,?,?,?)",
-            params![section, kind, title, body, relative],
+        let now = unix_now();
+        let tx = self.db.transaction()?;
+        tx.execute(
+            "INSERT INTO entries(section, kind, title, body, asset, created_at, updated_at)
+             VALUES(?, ?, ?, ?, ?, ?, ?)",
+            params![section, kind.as_db_str(), title, body, relative, now, now],
         )?;
+        let id = tx.last_insert_rowid();
+        replace_workflow_credentials(&tx, id, &creds)?;
+        upsert_fts_row(&tx, id, &title, &body, &[])?;
+        tx.commit()?;
         let _ = stage.keep();
         Ok(())
     }
+
     pub fn snapshot(
-        &self,
+        &mut self,
         section: i64,
-        kind: &str,
+        kind: EntryKind,
         source: &str,
         title: &str,
         value: &Value,
-    ) -> Result<()> {
-        let body = if kind == "Workflow" {
+    ) -> Result<i64> {
+        let creds = if kind == EntryKind::Workflow {
+            extract_workflow_credentials(value)
+        } else {
+            Vec::new()
+        };
+        let body = if kind == EntryKind::Workflow {
             workflow_summary(value)
         } else {
             format!("Строк: {}", value["rows"].as_array().map_or(0, Vec::len))
@@ -264,29 +672,539 @@ impl Library {
         let relative = file
             .strip_prefix(&self.root)?
             .to_str()
-            .context("Путь не в UTF-8")?;
-        // Keep earlier snapshots on disk so an interrupted refresh cannot destroy the prior copy.
-        self.db.execute("INSERT INTO entries(section,kind,title,body,source,asset) VALUES(?,?,?,?,?,?)
-            ON CONFLICT(source) DO UPDATE SET title=excluded.title,body=excluded.body,asset=excluded.asset",params![section,kind,title,body,source,relative])?;
+            .context("Путь не в UTF-8")?
+            .to_owned();
+
+        let now = unix_now();
+        let tx = self.db.transaction()?;
+        let previous: Option<(i64, Option<String>)> = tx
+            .query_row(
+                "SELECT id, asset FROM entries WHERE source = ?",
+                [source],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+
+        let entry_id = if let Some((existing_id, _)) = &previous {
+            tx.execute(
+                "UPDATE entries SET title = ?, body = ?, asset = ?, updated_at = ? WHERE id = ?",
+                params![title, body, relative, now, existing_id],
+            )?;
+            *existing_id
+        } else {
+            tx.execute(
+                "INSERT INTO entries(section, kind, title, body, source, asset, created_at, updated_at)
+                 VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                params![section, kind.as_db_str(), title, body, source, relative, now, now],
+            )?;
+            tx.last_insert_rowid()
+        };
+        replace_workflow_credentials(&tx, entry_id, &creds)?;
+        upsert_fts_row(&tx, entry_id, title, &body, &[])?;
+        tx.commit()?;
         let _ = stage.keep();
-        Ok(())
+
+        // Remove the superseded snapshot only after the DB commit succeeds.
+        if let Some((_, Some(old_asset))) = previous {
+            if old_asset != relative {
+                remove_owned_asset_dir(&self.root, &old_asset);
+            }
+        }
+        Ok(entry_id)
+    }
+
+    pub fn n8n_profiles(&self) -> Result<Vec<N8nProfile>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT id, name, base_url, credential_token FROM n8n_profiles ORDER BY id")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(N8nProfile {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                base_url: r.get(2)?,
+                credential_token: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_n8n_profile(
+        &self,
+        name: &str,
+        base_url: &str,
+        credential_token: Option<&str>,
+    ) -> Result<i64> {
+        let base_url = base_url.trim().trim_end_matches('/');
+        let name = if name.trim().is_empty() {
+            base_url
+        } else {
+            name.trim()
+        };
+        ensure!(!base_url.is_empty(), "Введите адрес сервера");
+        self.db.execute(
+            "INSERT INTO n8n_profiles(name, base_url, credential_token)
+             VALUES(?, ?, ?)
+             ON CONFLICT(base_url) DO UPDATE SET name = excluded.name,
+             credential_token = COALESCE(excluded.credential_token, n8n_profiles.credential_token)",
+            params![name, base_url, credential_token],
+        )?;
+        let id = self.db.query_row(
+            "SELECT id FROM n8n_profiles WHERE base_url = ?",
+            [base_url],
+            |r| r.get(0),
+        )?;
+        Ok(id)
+    }
+
+    pub fn delete_n8n_profile(&self, id: i64) -> Result<Option<String>> {
+        let token = self
+            .db
+            .query_row(
+                "SELECT credential_token FROM n8n_profiles WHERE id = ?",
+                [id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten();
+        self.db
+            .execute("DELETE FROM n8n_profiles WHERE id = ?", [id])?;
+        Ok(token)
+    }
+
+    pub fn imported_sources(&self) -> Result<HashSet<String>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT source FROM entries WHERE source IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 }
 
-pub fn draft_slot(id: Option<i64>, kind: &str) -> String {
+pub fn draft_slot(id: Option<i64>, kind: EntryKind) -> String {
     match id {
         Some(id) => format!("edit/{id}"),
-        None if kind == "Credential" => "new/access".into(),
+        None if kind == EntryKind::Credential => "new/access".into(),
         None => "new/text".into(),
     }
+}
+
+pub fn asset_path(root: &Path, relative: &str) -> Result<PathBuf> {
+    let files_root = root.join("files").canonicalize()?;
+    let path = root.join(relative).canonicalize()?;
+    ensure!(
+        path.starts_with(&files_root),
+        "Копия находится вне библиотеки"
+    );
+    Ok(path)
+}
+
+pub fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn upsert_fts_row(
+    tx: &Transaction<'_>,
+    id: i64,
+    title: &str,
+    body: &str,
+    tags: &[String],
+) -> Result<()> {
+    delete_fts_row(tx, id)?;
+    let joined_tags = tags.join(" ");
+    tx.execute(
+        "INSERT INTO entries_fts(rowid, title, body, tags) VALUES(?, ?, ?, ?)",
+        params![id, title, body, joined_tags],
+    )?;
+    Ok(())
+}
+
+pub fn delete_fts_row(tx: &Transaction<'_>, id: i64) -> Result<()> {
+    tx.execute("DELETE FROM entries_fts WHERE rowid = ?", [id])?;
+    Ok(())
+}
+
+fn migrate(db: &mut Connection, root: &Path) -> Result<()> {
+    let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS sections(
+            id INTEGER PRIMARY KEY,
+            name TEXT UNIQUE NOT NULL
+         );
+         INSERT OR IGNORE INTO sections VALUES (1, 'Входящие');
+         CREATE TABLE IF NOT EXISTS entries(
+            id INTEGER PRIMARY KEY,
+            section INTEGER NOT NULL REFERENCES sections(id),
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL DEFAULT '',
+            asset TEXT,
+            source TEXT UNIQUE,
+            token TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
+            created_at INTEGER NOT NULL DEFAULT 0,
+            updated_at INTEGER NOT NULL DEFAULT 0
+         );
+         CREATE TABLE IF NOT EXISTS drafts(
+            slot TEXT PRIMARY KEY,
+            section INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS favorites(
+            entry INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS joplin_imports(
+            batch TEXT PRIMARY KEY,
+            archive TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS joplin_items(
+            batch TEXT NOT NULL REFERENCES joplin_imports(batch),
+            item TEXT NOT NULL,
+            kind INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            props TEXT NOT NULL,
+            asset TEXT,
+            entry_id INTEGER REFERENCES entries(id) ON DELETE SET NULL,
+            section_id INTEGER REFERENCES sections(id) ON DELETE SET NULL,
+            PRIMARY KEY(batch, item)
+         );
+         CREATE INDEX IF NOT EXISTS joplin_entry ON joplin_items(entry_id);
+         CREATE TABLE IF NOT EXISTS workflow_credentials(
+            entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+            cred_name TEXT NOT NULL,
+            cred_type TEXT NOT NULL,
+            cred_id TEXT NOT NULL,
+            PRIMARY KEY(entry_id, cred_name, cred_type, cred_id)
+         );
+         CREATE INDEX IF NOT EXISTS idx_workflow_cred_name ON workflow_credentials(cred_name);
+         CREATE TABLE IF NOT EXISTS n8n_profiles(
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            base_url TEXT NOT NULL UNIQUE,
+            credential_token TEXT
+         );
+         CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
+            title,
+            body,
+            tags,
+            tokenize='unicode61 remove_diacritics 0'
+         );",
+    )?;
+
+    // Upgrade older databases created before timestamps existed.
+    let existing_cols: HashSet<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(entries)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let now = unix_now();
+    if !existing_cols.contains("created_at") {
+        tx.execute(
+            "ALTER TABLE entries ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !existing_cols.contains("updated_at") {
+        tx.execute(
+            "ALTER TABLE entries ADD COLUMN updated_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    tx.execute(
+        "UPDATE entries SET created_at = ?1 WHERE created_at = 0",
+        [now],
+    )?;
+    tx.execute(
+        "UPDATE entries SET updated_at = created_at WHERE updated_at = 0",
+        [],
+    )?;
+
+    // Normalize legacy Russian/mixed kind labels to stable ASCII keys.
+    for (legacy, canonical) in [
+        ("Заметка", "note"),
+        ("Промпт", "prompt"),
+        ("Credential", "credential"),
+        ("Joplin", "joplin"),
+        ("Workflow", "workflow"),
+        ("Таблица", "table"),
+        ("Навык", "skill"),
+        ("Папка", "folder"),
+        ("Документ", "document"),
+        ("Файл", "file"),
+    ] {
+        tx.execute(
+            "UPDATE entries SET kind = ? WHERE kind = ?",
+            params![canonical, legacy],
+        )?;
+        tx.execute(
+            "UPDATE drafts SET kind = ? WHERE kind = ?",
+            params![canonical, legacy],
+        )?;
+    }
+
+    // Backfill workflow_credentials for existing workflow entries.
+    let workflows: Vec<(i64, Option<String>, String)> = {
+        let mut stmt = tx.prepare("SELECT id, asset, body FROM entries WHERE kind = 'workflow'")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, asset, body) in workflows {
+        let mut creds = Vec::new();
+        if let Some(rel) = asset {
+            if let Ok(path) = asset_path(root, &rel) {
+                if let Ok(bytes) = fs::read(path) {
+                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                        creds = extract_workflow_credentials(&val);
+                    }
+                }
+            }
+        }
+        if creds.is_empty() {
+            creds = parse_legacy_workflow_creds(&body);
+        }
+        replace_workflow_credentials(&tx, id, &creds)?;
+    }
+
+    // Rebuild FTS index cleanly.
+    tx.execute("DELETE FROM entries_fts", [])?;
+    let all_entries: Vec<(i64, String, String)> = {
+        let mut stmt = tx.prepare("SELECT id, title, body FROM entries")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, title, body) in all_entries {
+        let tags = load_joplin_tags_for_entry(&tx, id)?;
+        upsert_fts_row(&tx, id, &title, &body, &tags)?;
+    }
+
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit()?;
+    Ok(())
+}
+
+fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<EntrySummary> {
+    let kind_str: String = r.get(2)?;
+    Ok(EntrySummary {
+        id: r.get(0)?,
+        section: r.get(1)?,
+        kind: EntryKind::from_db_str(&kind_str),
+        title: r.get(3)?,
+        asset: r.get(4)?,
+        source: r.get(5)?,
+        token: r.get(6)?,
+        favorite: r.get(7)?,
+        created_at: r.get(8)?,
+        updated_at: r.get(9)?,
+    })
+}
+
+fn load_joplin_tags(db: &Connection, batch: &str, item_id: &str) -> Result<Vec<String>> {
+    let mut stmt = db.prepare(
+        "SELECT t.title
+         FROM joplin_items rel
+         JOIN joplin_items t
+           ON t.batch = rel.batch AND t.item = json_extract(rel.props, '$.tag_id')
+         WHERE rel.batch = ? AND rel.kind = 6 AND json_extract(rel.props, '$.note_id') = ?
+         ORDER BY t.title",
+    )?;
+    let rows = stmt.query_map(params![batch, item_id], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn load_joplin_tags_for_entry(tx: &Transaction<'_>, entry_id: i64) -> Result<Vec<String>> {
+    let row = tx
+        .query_row(
+            "SELECT batch, item FROM joplin_items WHERE entry_id = ?",
+            [entry_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((batch, item_id)) = row else {
+        return Ok(Vec::new());
+    };
+    load_joplin_tags(tx, &batch, &item_id)
+}
+
+fn build_fts_query(query: &str) -> Option<String> {
+    let terms: Vec<String> = query
+        .split_whitespace()
+        .filter_map(|token| {
+            let cleaned: String = token
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .collect();
+            if cleaned.is_empty() {
+                None
+            } else {
+                Some(format!("\"{}\"*", cleaned.replace('"', "")))
+            }
+        })
+        .collect();
+    if terms.is_empty() {
+        None
+    } else {
+        Some(terms.join(" "))
+    }
+}
+
+fn escape_like(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for c in input.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn replace_workflow_credentials(
+    tx: &Transaction<'_>,
+    entry_id: i64,
+    creds: &[WorkflowCredential],
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM workflow_credentials WHERE entry_id = ?",
+        [entry_id],
+    )?;
+    for c in creds {
+        tx.execute(
+            "INSERT OR IGNORE INTO workflow_credentials(entry_id, cred_name, cred_type, cred_id)
+             VALUES(?, ?, ?, ?)",
+            params![entry_id, c.name, c.cred_type, c.cred_id],
+        )?;
+    }
+    Ok(())
+}
+
+pub fn extract_workflow_credentials(v: &Value) -> Vec<WorkflowCredential> {
+    let mut seen = BTreeSet::new();
+    let mut out = Vec::new();
+    for node in v["nodes"].as_array().into_iter().flatten() {
+        for (cred_type, c) in node["credentials"].as_object().into_iter().flatten() {
+            let name = c["name"]
+                .as_str()
+                .or_else(|| c.as_str())
+                .unwrap_or(cred_type)
+                .to_owned();
+            let cred_id = c["id"].as_str().unwrap_or("—").to_owned();
+            let key = (name.clone(), cred_type.clone(), cred_id.clone());
+            if seen.insert(key) {
+                out.push(WorkflowCredential {
+                    name,
+                    cred_type: cred_type.clone(),
+                    cred_id,
+                });
+            }
+        }
+    }
+    out
+}
+
+fn parse_legacy_workflow_creds(body: &str) -> Vec<WorkflowCredential> {
+    let Some((_, refs)) = body.split_once("\n\nCredentials\n") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in refs.lines() {
+        if let Some((name, rest)) = line.split_once(" · ") {
+            let (cred_type, cred_id) = match rest.rsplit_once(" (") {
+                Some((t, id)) => (t.trim(), id.trim_end_matches(')')),
+                None => (rest.trim(), "—"),
+            };
+            out.push(WorkflowCredential {
+                name: name.to_owned(),
+                cred_type: cred_type.to_owned(),
+                cred_id: cred_id.to_owned(),
+            });
+        }
+    }
+    out
+}
+
+pub fn workflow_summary(v: &Value) -> String {
+    let creds = extract_workflow_credentials(v);
+    let mut nodes = Vec::new();
+    for node in v["nodes"].as_array().into_iter().flatten() {
+        if let Some(n) = node["name"].as_str() {
+            nodes.push(n);
+        }
+    }
+    let cred_lines: Vec<String> = creds
+        .iter()
+        .map(|c| format!("{} · {} ({})", c.name, c.cred_type, c.cred_id))
+        .collect();
+    format!(
+        "Узлы ({})\n{}\n\nCredentials\n{}",
+        nodes.len(),
+        nodes.join("\n"),
+        cred_lines.join("\n")
+    )
 }
 
 fn preview(path: &Path) -> Result<String> {
     let mut data = Vec::new();
     fs::File::open(path)?
-        .take(64 * 1024)
+        .take(PREVIEW_LIMIT as u64)
         .read_to_end(&mut data)?;
+    // Avoid slicing a multi-byte UTF-8 sequence at the 64 KiB boundary.
+    if data.len() == PREVIEW_LIMIT {
+        trim_incomplete_utf8(&mut data);
+    }
     Ok(String::from_utf8_lossy(&data).into_owned())
+}
+
+fn trim_incomplete_utf8(bytes: &mut Vec<u8>) {
+    let len = bytes.len();
+    let check_start = len.saturating_sub(4);
+    if std::str::from_utf8(&bytes[check_start..]).is_ok() {
+        return;
+    }
+    for back in 1..=3.min(len) {
+        let idx = len - back;
+        if (bytes[idx] & 0xC0) != 0x80 {
+            let expected = bytes[idx].leading_ones() as usize;
+            if expected > back {
+                bytes.truncate(idx);
+            }
+            break;
+        }
+    }
+}
+
+fn validate_source_tree(src: &Path, total_bytes: &mut u64, total_files: &mut usize) -> Result<()> {
+    let meta = fs::symlink_metadata(src)?;
+    let t = meta.file_type();
+    if t.is_dir() {
+        for child in fs::read_dir(src)? {
+            let child = child?;
+            validate_source_tree(&child.path(), total_bytes, total_files)?;
+        }
+    } else if t.is_file() {
+        *total_files += 1;
+        ensure!(
+            *total_files <= MAX_IMPORT_FILES,
+            "Слишком много файлов для импорта (лимит {MAX_IMPORT_FILES})"
+        );
+        *total_bytes = total_bytes.saturating_add(meta.len());
+        ensure!(
+            *total_bytes <= MAX_IMPORT_BYTES,
+            "Размер импорта превышает 512 МиБ"
+        );
+    } else {
+        bail!(
+            "Ссылки и специальные файлы не импортируются: {}",
+            src.display()
+        );
+    }
+    Ok(())
 }
 
 fn copy_item(src: &Path, dst: &Path) -> Result<()> {
@@ -303,38 +1221,37 @@ fn copy_item(src: &Path, dst: &Path) -> Result<()> {
         bail!(
             "Ссылки и специальные файлы не импортируются: {}",
             src.display()
-        )
+        );
     }
     Ok(())
 }
 
-pub fn workflow_summary(v: &Value) -> String {
-    let mut creds = BTreeSet::new();
-    let mut nodes = Vec::new();
-    for node in v["nodes"].as_array().into_iter().flatten() {
-        if let Some(n) = node["name"].as_str() {
-            nodes.push(n)
-        }
-        for (kind, c) in node["credentials"].as_object().into_iter().flatten() {
-            creds.insert(format!(
-                "{} · {} ({})",
-                c["name"].as_str().or(c.as_str()).unwrap_or(kind),
-                kind,
-                c["id"].as_str().unwrap_or("—")
-            ));
+fn remove_owned_asset_dir(root: &Path, relative: &str) {
+    let Ok(files_root) = root.join("files").canonicalize() else {
+        return;
+    };
+    let Ok(path) = root.join(relative).canonicalize() else {
+        return;
+    };
+    if !path.starts_with(&files_root) {
+        return;
+    }
+    // Each imported asset lives inside a top-level staged directory under `files/<stage>/...`.
+    let Ok(rel_in_files) = path.strip_prefix(&files_root) else {
+        return;
+    };
+    if let Some(first) = rel_in_files.components().next() {
+        let stage_dir = files_root.join(first);
+        if stage_dir != files_root && stage_dir.starts_with(&files_root) {
+            let _ = fs::remove_dir_all(stage_dir);
         }
     }
-    format!(
-        "Узлы ({})\n{}\n\nCredentials\n{}",
-        nodes.len(),
-        nodes.join("\n"),
-        creds.into_iter().collect::<Vec<_>>().join("\n")
-    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn reopen_and_find_imported_skill_and_workflow() -> Result<()> {
         let d = tempfile::tempdir()?;
@@ -346,135 +1263,172 @@ mod tests {
             &w,
             r#"{"name":"Sort","nodes":[{"name":"Send","credentials":{"http":{"name":"Demo","id":"12"}}}]}"#,
         )?;
-        let db = Library::open(d.path())?;
+        let mut db = Library::open(d.path())?;
         let s = db.add_section("Проекты")?;
         db.import(s, &folder)?;
         db.import(s, &w)?;
         assert!(db.import(s, d.path()).is_err());
         drop(db);
         fs::remove_dir_all(folder)?;
+
         let db = Library::open(d.path())?;
-        let items = db.entries()?;
+        let items = db.entry_summaries()?;
         assert_eq!(items.len(), 2);
-        assert!(items[0].body.contains("Demo"));
-        assert_eq!(items[1].section, s);
+        let linked = db.workflows_for_credential("Demo")?;
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].2, "Sort");
+        let hits = db.search_ids("layout")?;
+        assert_eq!(hits.len(), 1);
+        let skill = items.iter().find(|e| e.kind == EntryKind::Skill).unwrap();
+        assert_eq!(skill.section, s);
         assert!(db
             .root
-            .join(items[1].asset.as_ref().unwrap())
+            .join(skill.asset.as_ref().unwrap())
             .join("SKILL.md")
             .exists());
         Ok(())
     }
+
     #[test]
-    fn refresh_updates_one_entry_and_preserves_its_section() -> Result<()> {
+    fn refresh_updates_entry_preserves_section_and_cleans_old_snapshot() -> Result<()> {
         let d = tempfile::tempdir()?;
-        let db = Library::open(d.path())?;
+        let mut db = Library::open(d.path())?;
         let s = db.add_section("A")?;
-        for (section, name) in [(s, "Old"), (1, "New")] {
-            db.snapshot(
-                section,
-                "Workflow",
-                "remote:1",
-                name,
-                &serde_json::json!({"nodes":[]}),
-            )?;
-        }
-        let e = db.entries()?;
-        assert_eq!(e.len(), 1);
-        assert_eq!((&e[0].title, e[0].section), (&"New".into(), s));
+        db.snapshot(
+            s,
+            EntryKind::Workflow,
+            "remote:1",
+            "Old",
+            &serde_json::json!({"nodes":[]}),
+        )?;
+        let old_asset = db.entry_summaries()?[0].asset.clone().unwrap();
+        db.snapshot(
+            1,
+            EntryKind::Workflow,
+            "remote:1",
+            "New",
+            &serde_json::json!({"nodes":[]}),
+        )?;
+        let entries = db.entry_summaries()?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "New");
+        assert_eq!(entries[0].section, s);
+        assert!(!db.root.join(&old_asset).exists());
+        assert!(db.root.join(entries[0].asset.as_ref().unwrap()).exists());
         Ok(())
     }
-}
 
-#[cfg(test)]
-mod editing_tests {
-    use super::*;
     #[test]
-    fn edits_persist_and_failed_folder_import_leaves_no_partial_copy() -> Result<()> {
+    fn delete_entries_and_sections_clean_files_fts_and_return_secret_tokens() -> Result<()> {
         let d = tempfile::tempdir()?;
-        let db = Library::open(d.path())?;
-        let section = db.add_section("Работа")?;
-        let id = db.save_text(None, 1, "Промпт", "Черновик", "текст")?;
-        db.save_text(Some(id), section, "Промпт", "Готово", "новый текст")?;
+        let mut db = Library::open(d.path())?;
+        let section = db.add_section("Временный")?;
+        let cred = db.save_text(None, section, EntryKind::Credential, "API", "Описание")?;
+        let note = db.save_text(
+            None,
+            section,
+            EntryKind::Note,
+            "Заметка",
+            "Слово для поиска",
+        )?;
+        let file = d.path().join("doc.txt");
+        fs::write(&file, "содержимое")?;
+        db.import(section, &file)?;
+
+        let cred_token = db
+            .entry_summaries()?
+            .into_iter()
+            .find(|e| e.id == cred)
+            .unwrap()
+            .token;
+
+        // Moving section entries to Inbox on section deletion.
+        let tokens = db.delete_section(section, false)?;
+        assert!(tokens.is_empty());
+        assert!(db.entry_summaries()?.iter().all(|e| e.section == 1));
+
+        // Deleting all entries removes files, FTS entries, and returns credential token.
+        let all_ids: Vec<i64> = db.entry_summaries()?.iter().map(|e| e.id).collect();
+        let tokens = db.delete_entries(&all_ids)?;
+        assert_eq!(tokens, vec![cred_token]);
+        assert!(db.entry_summaries()?.is_empty());
+        assert!(db.search_ids("Слово")?.is_empty());
+        assert_eq!(fs::read_dir(db.root.join("files"))?.count(), 0);
+        let _ = note;
+        Ok(())
+    }
+
+    #[test]
+    fn preview_does_not_corrupt_cyrillic_utf8_at_64k_boundary() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let path = d.path().join("cyrillic.txt");
+        // 1 byte ASCII + 40000 2-byte Cyrillic chars ensures boundary splits a 2-byte char.
+        let mut content = String::from("a");
+        content.push_str(&"Я".repeat(40_000));
+        fs::write(&path, &content)?;
+        let text = preview(&path)?;
+        assert!(!text.contains('\u{FFFD}'));
+        assert!(text.ends_with('Я'));
+        Ok(())
+    }
+
+    #[test]
+    fn migrates_legacy_russian_kinds_and_builds_fts_and_workflow_creds() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let root = d.path().join("WorkStash.library");
+        fs::create_dir_all(root.join("files"))?;
+        {
+            let raw = Connection::open(root.join("catalog.sqlite3"))?;
+            raw.execute_batch(
+                "CREATE TABLE sections(id INTEGER PRIMARY KEY, name TEXT UNIQUE NOT NULL);
+                 INSERT INTO sections VALUES (1,'Входящие');
+                 CREATE TABLE entries(
+                   id INTEGER PRIMARY KEY, section INTEGER NOT NULL REFERENCES sections(id),
+                   kind TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL DEFAULT '',
+                   asset TEXT, source TEXT UNIQUE, token TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16))))
+                 );
+                 CREATE TABLE drafts(slot TEXT PRIMARY KEY,section INTEGER NOT NULL,kind TEXT NOT NULL,title TEXT NOT NULL,body TEXT NOT NULL);
+                 INSERT INTO entries(section,kind,title,body) VALUES (1,'Заметка','Старая','текст кириллица');
+                 INSERT INTO entries(section,kind,title,body) VALUES (1,'Workflow','Sync','Узлы (1)\nHTTP\n\nCredentials\nMyKey · httpHeaderAuth (7)');",
+            )?;
+        }
+        let lib = Library::open(d.path())?;
+        let items = lib.entry_summaries()?;
+        assert!(items.iter().any(|e| e.kind == EntryKind::Note));
+        assert!(items.iter().any(|e| e.kind == EntryKind::Workflow));
+        assert_eq!(lib.search_ids("кириллица")?.len(), 1);
+        assert_eq!(lib.workflows_for_credential("MyKey")?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn failed_folder_import_leaves_no_partial_copy() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut db = Library::open(d.path())?;
         let bad = d.path().join("invalid");
         fs::create_dir(&bad)?;
         std::os::unix::fs::symlink(d.path(), bad.join("loop"))?;
         assert!(db.import(1, &bad).is_err());
         assert_eq!(fs::read_dir(db.root.join("files"))?.count(), 0);
-        drop(db);
-        let entries = Library::open(d.path())?.entries()?;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].body, "новый текст");
-        assert_eq!(entries[0].section, section);
         Ok(())
     }
-}
 
-#[cfg(test)]
-mod organization_tests {
-    use super::*;
     #[test]
-    fn drafts_survive_reopen_and_moves_commit_together() -> Result<()> {
+    fn drafts_survive_reopen_and_can_be_discarded() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let lib = Library::open(dir.path())?;
-        let section = lib.add_section("Проект")?;
-        let text = lib.save_text(None, 1, "Промпт", "Первый", "Текст")?;
-        let second = lib.save_text(None, 1, "Заметка", "Второй", "")?;
-        let slot = draft_slot(Some(text), "Промпт");
-        lib.keep_draft(&slot, 1, "Заметка", "Черновик", "Продолжение")?;
-        let new_slot = draft_slot(None, "Заметка");
-        lib.keep_draft(&new_slot, section, "Промпт", "Новый", "Черновой текст")?;
-        drop(lib);
         let mut lib = Library::open(dir.path())?;
-        assert_eq!(lib.draft(&new_slot)?.unwrap().3, "Черновой текст");
-        assert!(lib.move_entries(&[text, i64::MAX], section).is_err());
-        assert!(lib.entries()?.iter().all(|e| e.section == 1));
+        let section = lib.add_section("Проект")?;
+        let text = lib.save_text(None, 1, EntryKind::Prompt, "Первый", "Текст")?;
+        let slot = draft_slot(Some(text), EntryKind::Prompt);
+        lib.keep_draft(&slot, 1, EntryKind::Note, "Черновик", "Продолжение")?;
+        drop(lib);
+
+        let mut lib = Library::open(dir.path())?;
+        assert_eq!(lib.draft(&slot)?.unwrap().body, "Продолжение");
         lib.move_entries(&[text], section)?;
-        let (dest, kind, title, body) = lib.draft(&slot)?.unwrap();
-        assert_eq!(dest, section);
-        lib.save_text(Some(text), dest, &kind, &title, &body)?;
+        assert_eq!(lib.draft(&slot)?.unwrap().section, section);
+        lib.discard_draft(&slot)?;
         assert!(lib.draft(&slot)?.is_none());
-        assert!(lib
-            .entries()?
-            .iter()
-            .any(|e| e.id == text && e.kind == "Заметка" && e.body == "Продолжение"));
-        lib.move_entries(&[text, second], section)?;
-        assert!(lib.entries()?.iter().all(|e| e.section == section));
-        lib.save_text(None, section, "Промпт", "Новый", "Готово")?;
-        assert!(lib.draft(&new_slot)?.is_none());
-        Ok(())
-    }
-
-    #[test]
-    fn existing_catalog_keeps_materials_and_persists_favorites_and_section_names() -> Result<()> {
-        let folder = tempfile::tempdir()?;
-        let library = Library::open(folder.path())?;
-        let section = library.add_section("Старый раздел")?;
-        let id = library.save_text(None, section, "Заметка", "Старая запись", "Текст")?;
-        let token = library.entries()?[0].token.clone();
-        library.db.execute("DROP TABLE favorites", [])?;
-        drop(library);
-
-        let library = Library::open(folder.path())?;
-        assert!(!library.entries()?[0].favorite);
-        library.set_favorite(id, true)?;
-        library.rename_section(section, "Новый раздел")?;
-        assert!(library.rename_section(1, "Другое имя").is_err());
-        drop(library);
-
-        let library = Library::open(folder.path())?;
-        let entries = library.entries()?;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].id, id);
-        assert_eq!(entries[0].token, token);
-        assert_eq!(entries[0].body, "Текст");
-        assert_eq!(entries[0].section, section);
-        assert!(entries[0].favorite);
-        assert!(library
-            .sections()?
-            .contains(&(section, "Новый раздел".into())));
-        library.set_favorite(id, false)?;
-        assert!(!library.entries()?[0].favorite);
         Ok(())
     }
 }

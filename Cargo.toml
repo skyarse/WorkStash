@@ -10,28 +10,33 @@ license = "GPL-3.0-only"
 [dependencies]
 anyhow = "1"
 csv = "1"
-mundy = { version = "0.2.3", default-features = false, features = ["color-scheme", "callback", "async-io"] }
 eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui_commonmark = "0.20"
+mundy = { version = "0.2.3", default-features = false, features = ["color-scheme", "callback", "async-io"] }
+oo7 = { version = "0.4", default-features = false, features = ["async-std", "native_crypto"] }
+pollster = "0.4"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde_json = "1"
+sha2 = "0.10"
+tar = "0.4"
 tempfile = "3"
 ureq = { version = "2.12", features = ["json"] }
 url = "2"
+wl-clipboard-rs = "0.9"
+zeroize = "1"
 
 [profile.release]
 strip = true
 
 [package.metadata.generate-rpm]
-release = "0.5.dev"
+release = "0.6.dev"
 assets = [
     { source = "target/release/workstash", dest = "/usr/bin/workstash", mode = "755" },
     { source = "packaging/io.github.skyarse.WorkStash.desktop", dest = "/usr/share/applications/io.github.skyarse.WorkStash.desktop", mode = "644" },
+    { source = "packaging/io.github.skyarse.WorkStash.svg", dest = "/usr/share/icons/hicolor/scalable/apps/io.github.skyarse.WorkStash.svg", mode = "644" },
     { source = "LICENSE", dest = "/usr/share/licenses/workstash/LICENSE", mode = "644", doc = true },
 ]
 
 [package.metadata.generate-rpm.requires]
-kdialog = "*"
-libsecret = "*"
 xdg-utils = "*"
-python3-pyqt6 = "*"
-python3-markdown = "*"

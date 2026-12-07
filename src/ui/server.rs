@@ -1,0 +1,178 @@
+use crate::{app::App, desktop, remote::Resource};
+use eframe::egui::{self, RichText};
+use zeroize::Zeroizing;
+
+pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let ctx = ui.ctx().clone();
+    if app.server.is_none() {
+        return;
+    }
+
+    ui.heading("Импорт из n8n");
+
+    // Saved server profiles bar.
+    if !app.n8n_profiles.is_empty() {
+        ui.label(RichText::new("Сохранённые серверы").small().weak());
+        let mut pick_profile = None;
+        let mut delete_profile = None;
+        for profile in &app.n8n_profiles {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(&profile.name)
+                    .on_hover_text(&profile.base_url)
+                    .clicked()
+                {
+                    pick_profile = Some(profile.clone());
+                }
+                if ui
+                    .small_button("×")
+                    .on_hover_text("Удалить профиль сервера")
+                    .clicked()
+                {
+                    delete_profile = Some(profile.id);
+                }
+            });
+        }
+        if let Some(profile) = pick_profile {
+            if let Some(p) = app.server.as_mut() {
+                p.profile_name = profile.name;
+                p.base = profile.base_url;
+                p.choices.clear();
+            }
+            if let Some(token) = profile.credential_token {
+                app.secret_job = Some(desktop::read_secret_async(
+                    token,
+                    Some(profile.id),
+                    ctx.clone(),
+                ));
+            }
+        }
+        if let Some(pid) = delete_profile {
+            if let Some(lib) = app.library.as_ref() {
+                match lib.delete_n8n_profile(pid) {
+                    Ok(token) => {
+                        if let Some(tok) = token {
+                            app.secret_job =
+                                Some(desktop::delete_secrets_async(vec![tok], ctx.clone()));
+                        }
+                        app.n8n_profiles = lib.n8n_profiles().unwrap_or_default();
+                    }
+                    Err(err) => app.status = format!("{err:#}"),
+                }
+            }
+        }
+        ui.separator();
+    }
+
+    let imported = app.imported_sources.clone();
+    let scope_section = app.scope.section().unwrap_or(1);
+    let mut error_msg = None;
+
+    if let Some(p) = app.server.as_mut() {
+        ui.add_enabled_ui(p.job.is_none(), |ui| {
+            ui.label("Адрес сервера");
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut p.base)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("https://n8n.example.org"),
+                )
+                .changed()
+            {
+                p.choices.clear();
+            }
+            ui.label("API key");
+            let mut key_buf = p.key.as_str().to_owned();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut key_buf)
+                        .password(true)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed()
+            {
+                p.key = Zeroizing::new(key_buf);
+                p.choices.clear();
+            }
+            ui.checkbox(
+                &mut p.save_profile,
+                "Запомнить сервер (ключ в системном хранилище)",
+            );
+            if p.save_profile {
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.profile_name)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Название сервера (необязательно)"),
+                );
+            }
+
+            ui.horizontal(|ui| {
+                for (k, name) in [
+                    (Resource::Workflow, "Workflow"),
+                    (Resource::Table, "Data Tables"),
+                ] {
+                    if ui.selectable_value(&mut p.kind, k, name).changed() {
+                        p.choices.clear();
+                    }
+                }
+            });
+
+            if ui.button("Загрузить список").clicked() {
+                p.choices.clear();
+                if let Err(e) = p.start(None, ctx.clone()) {
+                    error_msg = Some(format!("{e:#}"));
+                }
+            }
+
+            if !p.choices.is_empty() {
+                ui.add_space(4.);
+                ui.add(
+                    egui::TextEdit::singleline(&mut p.filter)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Фильтр по названию…"),
+                );
+                let needle = p.filter.trim().to_lowercase();
+                let mut chosen = None;
+                egui::ScrollArea::vertical()
+                    .max_height(240.)
+                    .show(ui, |ui| {
+                        for row in &p.choices {
+                            if !needle.is_empty() && !row.name.to_lowercase().contains(&needle) {
+                                continue;
+                            }
+                            let is_saved = imported.contains(&row.source_url);
+                            let label = if is_saved {
+                                format!("✓  {}", row.name)
+                            } else {
+                                row.name.clone()
+                            };
+                            if ui
+                                .button(label)
+                                .on_hover_text(if is_saved {
+                                    "Уже импортировано — нажмите, чтобы обновить снапшот"
+                                } else {
+                                    "Сохранить локальную копию"
+                                })
+                                .clicked()
+                            {
+                                chosen = Some(row.id.clone());
+                            }
+                        }
+                    });
+                if let Some(id) = chosen {
+                    p.destination = scope_section;
+                    if let Err(e) = p.start(Some(id), ctx.clone()) {
+                        error_msg = Some(format!("{e:#}"));
+                    }
+                }
+            }
+        });
+        if p.job.is_some() {
+            ui.spinner();
+        }
+    }
+
+    if let Some(msg) = error_msg {
+        app.status = msg;
+    }
+}

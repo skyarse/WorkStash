@@ -1,5 +1,5 @@
-use crate::{kind_name, library::Entry};
-use std::collections::BTreeSet;
+use crate::model::{EntryKind, EntrySummary};
+use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Scope {
@@ -17,7 +17,7 @@ impl Scope {
         }
     }
 
-    fn includes(self, entry: &Entry) -> bool {
+    fn includes(self, entry: &EntrySummary) -> bool {
         match self {
             Self::All => true,
             Self::Favorites => entry.favorite,
@@ -29,16 +29,18 @@ impl Scope {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Sort {
     #[default]
+    Updated,
     Newest,
     Oldest,
     Title,
 }
 
 impl Sort {
-    pub const OPTIONS: [Self; 3] = [Self::Newest, Self::Oldest, Self::Title];
+    pub const OPTIONS: [Self; 4] = [Self::Updated, Self::Newest, Self::Oldest, Self::Title];
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Updated => "Сначала обновлённые",
             Self::Newest => "Сначала новые",
             Self::Oldest => "Сначала старые",
             Self::Title => "По названию",
@@ -50,10 +52,10 @@ impl Sort {
 pub struct Catalog {
     scope: Scope,
     sort: Sort,
-    kind: Option<String>,
+    kind: Option<EntryKind>,
     query: String,
     valid: bool,
-    pub kinds: Vec<String>,
+    pub kinds: Vec<EntryKind>,
     pub rows: Vec<usize>,
 }
 
@@ -62,37 +64,41 @@ impl Catalog {
         self.valid = false;
     }
 
+    pub fn needs_search(&self, query: &str) -> bool {
+        !self.valid || self.query != query.trim()
+    }
+
     pub fn refresh(
         &mut self,
-        entries: &[Entry],
+        entries: &[EntrySummary],
         scope: Scope,
         sort: Sort,
-        kind: &mut Option<String>,
+        kind: &mut Option<EntryKind>,
         query: &str,
+        search_hits: Option<&HashSet<i64>>,
     ) -> bool {
         let query = query.trim();
         if self.valid
             && self.scope == scope
             && self.sort == sort
-            && &self.kind == kind
+            && self.kind == *kind
             && self.query == query
         {
             return false;
         }
 
         if !self.valid || self.scope != scope {
-            let kinds: BTreeSet<_> = entries
+            let kinds: BTreeSet<EntryKind> = entries
                 .iter()
                 .filter(|entry| scope.includes(entry))
-                .map(|entry| entry.kind.as_str())
+                .map(|entry| entry.kind)
                 .collect();
-            self.kinds = kinds.into_iter().map(str::to_owned).collect();
+            self.kinds = kinds.into_iter().collect();
         }
-        if kind.as_ref().is_some_and(|kind| !self.kinds.contains(kind)) {
+        if kind.is_some_and(|k| !self.kinds.contains(&k)) {
             *kind = None;
         }
 
-        let needle = query.to_lowercase();
         self.rows.clear();
         self.rows.extend(
             entries
@@ -100,29 +106,38 @@ impl Catalog {
                 .enumerate()
                 .filter(|(_, entry)| {
                     scope.includes(entry)
-                        && kind.as_ref().is_none_or(|kind| kind == &entry.kind)
-                        && (needle.is_empty()
-                            || [
-                                entry.title.as_str(),
-                                entry.kind.as_str(),
-                                kind_name(&entry.kind),
-                                entry.body.as_str(),
-                            ]
-                            .iter()
-                            .any(|text| text.to_lowercase().contains(&needle)))
+                        && kind.is_none_or(|k| k == entry.kind)
+                        && (query.is_empty()
+                            || search_hits.is_some_and(|hits| hits.contains(&entry.id)))
                 })
                 .map(|(index, _)| index),
         );
         match sort {
-            Sort::Newest => {}
-            Sort::Oldest => self.rows.reverse(),
+            Sort::Updated => self.rows.sort_by(|&a, &b| {
+                entries[b]
+                    .updated_at
+                    .cmp(&entries[a].updated_at)
+                    .then_with(|| entries[b].id.cmp(&entries[a].id))
+            }),
+            Sort::Newest => self.rows.sort_by(|&a, &b| {
+                entries[b]
+                    .created_at
+                    .cmp(&entries[a].created_at)
+                    .then_with(|| entries[b].id.cmp(&entries[a].id))
+            }),
+            Sort::Oldest => self.rows.sort_by(|&a, &b| {
+                entries[a]
+                    .created_at
+                    .cmp(&entries[b].created_at)
+                    .then_with(|| entries[a].id.cmp(&entries[b].id))
+            }),
             Sort::Title => self
                 .rows
                 .sort_by_cached_key(|&index| entries[index].title.to_lowercase()),
         }
         self.scope = scope;
         self.sort = sort;
-        self.kind.clone_from(kind);
+        self.kind = *kind;
         self.query.clear();
         self.query.push_str(query);
         self.valid = true;
@@ -137,19 +152,28 @@ mod tests {
     use anyhow::Result;
 
     #[test]
-    fn search_sort_and_favorites_keep_material_order_until_inputs_change() -> Result<()> {
+    fn search_sort_and_favorites_use_fts_hits_and_cache() -> Result<()> {
         let folder = tempfile::tempdir()?;
-        let library = Library::open(folder.path())?;
+        let mut library = Library::open(folder.path())?;
         let section = library.add_section("Материалы")?;
-        let one = library.save_text(None, section, "Заметка", "Абрикос", "Пример")?;
-        let two = library.save_text(None, 1, "Промпт", "Яблоко", "пример")?;
-        library.save_text(None, 1, "Заметка", "Ананас", "Другое")?;
+        let one = library.save_text(None, section, EntryKind::Note, "Абрикос", "Пример")?;
+        let two = library.save_text(None, 1, EntryKind::Prompt, "Яблоко", "пример")?;
+        library.save_text(None, 1, EntryKind::Note, "Ананас", "Другое")?;
         library.set_favorite(one, true)?;
         library.set_favorite(two, true)?;
-        let entries = library.entries()?;
+
+        let entries = library.entry_summaries()?;
+        let hits = library.search_ids("ПРИМЕР")?;
         let mut catalog = Catalog::default();
         let mut kind = None;
-        assert!(catalog.refresh(&entries, Scope::Favorites, Sort::Title, &mut kind, "ПРИМЕР"));
+        assert!(catalog.refresh(
+            &entries,
+            Scope::Favorites,
+            Sort::Title,
+            &mut kind,
+            "ПРИМЕР",
+            Some(&hits)
+        ));
         assert_eq!(
             catalog
                 .rows
@@ -163,10 +187,18 @@ mod tests {
             Scope::Favorites,
             Sort::Title,
             &mut kind,
-            " ПРИМЕР "
+            " ПРИМЕР ",
+            Some(&hits)
         ));
-        kind = Some("Промпт".into());
-        assert!(catalog.refresh(&entries, Scope::Favorites, Sort::Title, &mut kind, "ПРИМЕР"));
+        kind = Some(EntryKind::Prompt);
+        assert!(catalog.refresh(
+            &entries,
+            Scope::Favorites,
+            Sort::Title,
+            &mut kind,
+            "ПРИМЕР",
+            Some(&hits)
+        ));
         assert_eq!(catalog.rows.len(), 1);
         assert_eq!(entries[catalog.rows[0]].id, two);
         assert!(catalog.refresh(
@@ -174,7 +206,8 @@ mod tests {
             Scope::Section(section),
             Sort::Title,
             &mut kind,
-            "ПРИМЕР"
+            "ПРИМЕР",
+            Some(&hits)
         ));
         assert_eq!(kind, None);
         assert_eq!(entries[catalog.rows[0]].id, one);

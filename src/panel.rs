@@ -3,12 +3,13 @@ use eframe::egui::{self, Align2, Rect, Response};
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Panel {
     Add,
-    Editor,
     Server,
     Settings,
     Section,
     RenameSection,
+    DeleteSection,
     Move,
+    DeleteEntries,
 }
 
 #[derive(Clone, Copy)]
@@ -18,6 +19,7 @@ pub struct OpenPanel {
     anchor: Rect,
     bounds: Rect,
 }
+
 impl OpenPanel {
     pub fn at(kind: Panel, trigger: &Response) -> Self {
         Self {
@@ -27,14 +29,17 @@ impl OpenPanel {
             bounds: Rect::NOTHING,
         }
     }
+
     pub fn anchored_at(&self, r: &Response) -> bool {
         self.anchor_id == r.id
     }
+
     pub fn track(&mut self, r: &Response) {
         if self.anchored_at(r) {
             self.anchor = r.rect;
         }
     }
+
     pub fn should_close(&self, ctx: &egui::Context) -> bool {
         ctx.input(|i| {
             i.key_pressed(egui::Key::Escape)
@@ -44,12 +49,13 @@ impl OpenPanel {
                         .is_some_and(|p| !self.bounds.contains(p) && !self.anchor.contains(p)))
         })
     }
+
     pub fn draw(&self, ctx: &egui::Context, body: impl FnOnce(&mut egui::Ui)) -> Rect {
         let screen = ctx.screen_rect();
         let width = (match self.kind {
-            Panel::Editor => 420.,
-            Panel::Server => 340.,
-            _ => 205.0_f32,
+            Panel::Server => 400.,
+            Panel::DeleteSection | Panel::DeleteEntries => 270.,
+            _ => 215.0_f32,
         })
         .min(screen.width() - 28.);
         let above = self.anchor.center().y > screen.center().y;
@@ -86,7 +92,7 @@ impl OpenPanel {
                             } else {
                                 screen.bottom() - y
                             } - 22.)
-                                .max(100.),
+                                .max(120.),
                         )
                         .show(ui, body);
                 })
@@ -94,6 +100,7 @@ impl OpenPanel {
             .response
             .rect
     }
+
     pub fn record_bounds(&mut self, bounds: Rect) {
         self.bounds = bounds;
     }

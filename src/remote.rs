@@ -1,13 +1,16 @@
+use crate::model::EntryKind;
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{collections::HashSet, io::Read, time::Duration};
 use url::Url;
+use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Resource {
     Workflow,
     Table,
 }
+
 impl Resource {
     fn path(self) -> &'static str {
         match self {
@@ -15,22 +18,27 @@ impl Resource {
             Self::Table => "data-tables",
         }
     }
-    pub fn label(self) -> &'static str {
+
+    pub fn entry_kind(self) -> EntryKind {
         match self {
-            Self::Workflow => "Workflow",
-            Self::Table => "Таблица",
+            Self::Workflow => EntryKind::Workflow,
+            Self::Table => EntryKind::Table,
         }
     }
 }
+
 pub struct Remote {
     agent: ureq::Agent,
     root: Url,
-    key: String,
+    key: Zeroizing<String>,
 }
+
 pub struct Choice {
     pub id: String,
     pub name: String,
+    pub source_url: String,
 }
+
 pub struct Snapshot {
     pub kind: Resource,
     pub source: String,
@@ -61,9 +69,10 @@ impl Remote {
                 .timeout(Duration::from_secs(30))
                 .build(),
             root,
-            key,
+            key: Zeroizing::new(key),
         })
     }
+
     fn endpoint(&self, segments: &[&str]) -> Result<Url> {
         let mut url = self.root.clone();
         for s in segments {
@@ -75,7 +84,8 @@ impl Remote {
         }
         Ok(url)
     }
-    fn get(&self, url: &Url) -> Result<Value> {
+
+    fn get_with_size(&self, url: &Url) -> Result<(Value, usize)> {
         let r = self
             .agent
             .get(url.as_str())
@@ -96,25 +106,32 @@ impl Remote {
             .take(32 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)?;
         ensure!(bytes.len() <= 32 * 1024 * 1024, "Ответ превышает 32 МиБ");
-        Ok(serde_json::from_slice(&bytes).context("Некорректный ответ n8n")?)
+        let size = bytes.len();
+        let value = serde_json::from_slice(&bytes).context("Некорректный ответ n8n")?;
+        Ok((value, size))
     }
+
+    fn get(&self, url: &Url) -> Result<Value> {
+        Ok(self.get_with_size(url)?.0)
+    }
+
     fn pages(&self, url: Url) -> Result<Vec<Value>> {
         let mut rows = Vec::new();
         let mut cursor: Option<String> = None;
         let mut seen = HashSet::new();
-        let mut total = 0;
+        let mut total = 0usize;
         loop {
             let mut page = url.clone();
             page.query_pairs_mut().append_pair("limit", "100");
             if let Some(c) = &cursor {
                 page.query_pairs_mut().append_pair("cursor", c);
             }
-            let mut response = self.get(&page)?;
+            let (mut response, page_bytes) = self.get_with_size(&page)?;
+            total = total.saturating_add(page_bytes);
+            ensure!(total <= 64 * 1024 * 1024, "Размер импорта превышает 64 МиБ");
             let data = response["data"]
                 .as_array_mut()
                 .context("В ответе нет списка data")?;
-            total += serde_json::to_vec(data)?.len();
-            ensure!(total <= 64 * 1024 * 1024, "Размер импорта превышает 64 МиБ");
             rows.append(data);
             match response["nextCursor"].as_str().filter(|s| !s.is_empty()) {
                 None => return Ok(rows),
@@ -123,22 +140,28 @@ impl Remote {
                         seen.insert(c.to_owned()) && seen.len() < 2000,
                         "Ошибка постраничной загрузки"
                     );
-                    cursor = Some(c.to_owned())
+                    cursor = Some(c.to_owned());
                 }
             }
         }
     }
+
     pub fn list(&self, kind: Resource) -> Result<Vec<Choice>> {
         self.pages(self.endpoint(&[kind.path()])?)?
             .into_iter()
             .map(|v| {
+                let id = v["id"].as_str().context("Нет ID")?.to_owned();
+                let name = v["name"].as_str().context("Нет названия")?.to_owned();
+                let source_url = self.endpoint(&[kind.path(), &id])?.to_string();
                 Ok(Choice {
-                    id: v["id"].as_str().context("Нет ID")?.to_owned(),
-                    name: v["name"].as_str().context("Нет названия")?.to_owned(),
+                    id,
+                    name,
+                    source_url,
                 })
             })
             .collect()
     }
+
     pub fn download(&self, kind: Resource, id: &str) -> Result<Snapshot> {
         let url = self.endpoint(&[kind.path(), id])?;
         let meta = self.get(&url)?;
@@ -147,7 +170,10 @@ impl Remote {
             .context("Нет названия ресурса")?
             .to_owned();
         let value = if kind == Resource::Table {
-            json!({"table":meta,"rows":self.pages(self.endpoint(&[kind.path(),id,"rows"])?)?})
+            json!({
+                "table": meta,
+                "rows": self.pages(self.endpoint(&[kind.path(), id, "rows"])?)?,
+            })
         } else {
             ensure!(meta["nodes"].is_array(), "В ответе нет узлов workflow");
             meta
@@ -159,6 +185,39 @@ impl Remote {
             value,
         })
     }
+}
+
+/// Parse an imported n8n `source` URL back into `(base_url, Resource, resource_id)`
+/// so saved workflows/tables can be refreshed with one click.
+pub fn parse_source_url(source: &str) -> Option<(String, Resource, String)> {
+    let url = Url::parse(source).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let segments: Vec<&str> = url.path_segments()?.collect();
+    if segments.len() < 4 {
+        return None;
+    }
+    let id = (*segments.last()?).to_owned();
+    let kind_seg = segments[segments.len() - 2];
+    let kind = match kind_seg {
+        "workflows" => Resource::Workflow,
+        "data-tables" => Resource::Table,
+        _ => return None,
+    };
+    let prefix = &segments[..segments.len() - 2];
+    if prefix.len() < 2 || prefix[prefix.len() - 2] != "api" || prefix[prefix.len() - 1] != "v1" {
+        return None;
+    }
+    let mut base = url.clone();
+    let base_segments = &prefix[..prefix.len() - 2];
+    let base_path = if base_segments.is_empty() {
+        String::new()
+    } else {
+        format!("/{}", base_segments.join("/"))
+    };
+    base.set_path(&base_path);
+    Some((base.to_string().trim_end_matches('/').to_owned(), kind, id))
 }
 
 #[cfg(test)]
@@ -185,8 +244,17 @@ mod tests {
             "https://n8n.example/sub/api/v1/workflows/a%2Fb"
         );
         assert!(r.endpoint(&[".."]).is_err());
+        assert_eq!(
+            parse_source_url("https://n8n.example/sub/api/v1/workflows/42"),
+            Some((
+                "https://n8n.example/sub".into(),
+                Resource::Workflow,
+                "42".into()
+            ))
+        );
         Ok(())
     }
+
     #[test]
     fn downloads_all_table_rows_with_get() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -231,7 +299,7 @@ mod tests {
         });
         let r = Remote {
             root: Url::parse(&format!("http://{address}/api/v1"))?,
-            key: "dummy".into(),
+            key: Zeroizing::new("dummy".into()),
             agent: ureq::AgentBuilder::new()
                 .timeout(Duration::from_secs(3))
                 .build(),

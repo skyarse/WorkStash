@@ -1,3 +1,4 @@
+use crate::app::config_file;
 use anyhow::Result;
 use eframe::egui::{self, Color32, FontId, Stroke, ThemePreference};
 use std::{fs, path::Path, sync::mpsc};
@@ -92,6 +93,17 @@ pub fn primary_button(ui: &egui::Ui, label: &'static str) -> egui::Button<'stati
         .fill(ui.visuals().selection.bg_fill)
 }
 
+pub fn danger_button(ui: &egui::Ui, label: &str) -> egui::Button<'static> {
+    let fill = if ui.visuals().dark_mode {
+        Color32::from_rgb(112, 42, 46)
+    } else {
+        Color32::from_rgb(244, 211, 213)
+    };
+    egui::Button::new(egui::RichText::new(label.to_owned()).strong())
+        .corner_radius(7)
+        .fill(fill)
+}
+
 pub fn secondary_text(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode {
         Color32::from_rgb(169, 185, 200)
@@ -120,7 +132,7 @@ impl Appearance {
             let _ = send.send(theme);
             ctx.request_repaint();
         });
-        let preference = super::config_file()
+        let preference = config_file()
             .map(|f| load(&f.with_file_name("theme")))
             .unwrap_or(ThemePreference::System);
         Self {
@@ -132,14 +144,21 @@ impl Appearance {
     }
 
     pub fn apply(&mut self, ctx: &egui::Context) {
+        let mut changed = false;
         for value in self.changes.try_iter() {
-            self.system = value;
+            if self.system != value {
+                self.system = value;
+                changed = true;
+            }
         }
-        ctx.set_theme(if self.preference == ThemePreference::System {
+        let target = if self.preference == ThemePreference::System {
             self.system
         } else {
             self.preference
-        });
+        };
+        if changed || ctx.options(|o| o.theme_preference != target) {
+            ctx.set_theme(target);
+        }
     }
 
     pub fn settings(&mut self, ui: &mut egui::Ui) -> Result<()> {
@@ -151,7 +170,7 @@ impl Appearance {
         if chosen != self.preference {
             self.preference = chosen;
             self.apply(ui.ctx());
-            let path = super::config_file()
+            let path = config_file()
                 .ok_or_else(|| anyhow::anyhow!("Не найдена папка настроек"))?
                 .with_file_name("theme");
             save(&path, chosen)?;
@@ -168,6 +187,7 @@ fn load(path: &Path) -> ThemePreference {
         .map(|c| c.0)
         .unwrap_or(ThemePreference::System)
 }
+
 fn save(path: &Path, preference: ThemePreference) -> Result<()> {
     use std::io::Write;
     let dir = path.parent().unwrap();
@@ -182,6 +202,7 @@ fn save(path: &Path, preference: ThemePreference) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
     fn old_config_and_theme_roundtrip() -> Result<()> {
         let dir = tempfile::tempdir()?;

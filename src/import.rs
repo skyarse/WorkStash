@@ -20,7 +20,7 @@ impl ImportJob {
         let (send, updates) = mpsc::channel();
         thread::spawn(move || {
             let result = (|| {
-                let library = Library::open(&parent)?;
+                let mut library = Library::open(&parent)?;
                 let mut messages = Vec::new();
                 let mut added = 0;
                 let mut failed = 0;
@@ -87,10 +87,11 @@ mod tests {
         };
         assert_eq!(progress, [1, 2]);
         assert!(message.contains("Добавлено: 1. Ошибок: 1."));
-        let entries = library.entries()?;
+        let entries = library.entry_summaries()?;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].section, section);
-        assert_eq!(entries[0].body, "Содержимое");
+        let detail = library.entry_detail(entries[0].id)?.unwrap();
+        assert_eq!(detail.body, "Содержимое");
         Ok(())
     }
 }
