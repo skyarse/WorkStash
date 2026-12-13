@@ -1,23 +1,29 @@
-use crate::{app::App, catalog::Scope, desktop::Picker, panel::Panel, ui::navigation_button};
+use crate::{
+    app::App, catalog::Scope, desktop::Picker, i18n::tr, panel::Panel, ui::navigation_button,
+};
 use eframe::egui::{self, RichText};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let lang = app.lang();
     ui.label(RichText::new("WorkStash").size(23.).strong());
     ui.add_space(13.);
-    for (scope, label) in [
-        (Scope::All, "Все материалы"),
-        (Scope::Favorites, "Избранное"),
-    ] {
-        if navigation_button(ui, app.scope == scope, label).clicked() {
+    for (scope, key) in [(Scope::All, "nav.all"), (Scope::Favorites, "nav.favorites")] {
+        if navigation_button(
+            ui,
+            app.scope == scope && app.tag_filter.is_none(),
+            tr(lang, key),
+        )
+        .clicked()
+        {
             app.switch_scope(scope);
         }
     }
 
     ui.add_space(14.);
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Разделы").strong().weak());
+        ui.label(RichText::new(tr(lang, "nav.sections")).strong().weak());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let button = ui.button("+ Раздел");
+            let button = ui.button(tr(lang, "nav.add_section"));
             if button.clicked() {
                 app.section_name.clear();
             }
@@ -49,8 +55,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if !app.tags.is_empty() {
         ui.add_space(10.);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Теги").strong().weak());
-            if app.tag_filter.is_some() && ui.small_button("Сбросить").clicked() {
+            ui.label(RichText::new(tr(lang, "nav.tags")).strong().weak());
+            if app.tag_filter.is_some() && ui.small_button(tr(lang, "nav.reset")).clicked() {
                 app.tag_filter = None;
             }
         });
@@ -85,12 +91,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
 
     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-        let button = ui.button("Настройки…");
+        let button = ui.button(tr(lang, "nav.settings"));
         app.trigger(&button, Panel::Settings);
         if ui
             .add_enabled(
                 app.import_job.is_none() && app.picker_job.is_none(),
-                egui::Button::new("Сменить библиотеку…"),
+                egui::Button::new(tr(lang, "nav.switch_library")),
             )
             .clicked()
         {

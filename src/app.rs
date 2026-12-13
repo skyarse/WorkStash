@@ -2,6 +2,7 @@ use crate::{
     appearance,
     catalog::{Catalog, Scope, Sort},
     desktop::{self, Picker},
+    i18n::{self, Lang, LangPreference},
     import::{self, ImportJob},
     joplin,
     library::{self, Library},
@@ -182,6 +183,7 @@ pub struct PromptFillState {
 
 pub struct App {
     pub appearance: Option<appearance::Appearance>,
+    pub lang_pref: LangPreference,
     pub panel: Option<OpenPanel>,
     pub selecting: bool,
     pub marked: BTreeSet<i64>,
@@ -230,6 +232,7 @@ impl Default for App {
     fn default() -> Self {
         Self {
             appearance: None,
+            lang_pref: LangPreference::Ru,
             panel: None,
             selecting: false,
             marked: BTreeSet::new(),
@@ -277,9 +280,14 @@ impl Default for App {
 }
 
 impl App {
+    pub fn lang(&self) -> Lang {
+        self.lang_pref.resolve()
+    }
+
     pub fn new(ctx: &egui::Context) -> Self {
         let mut app = Self {
             appearance: Some(appearance::Appearance::new(ctx)),
+            lang_pref: LangPreference::load_default(),
             ..Self::default()
         };
         if let Some(path) = config_file().and_then(|p| fs::read_to_string(p).ok()) {
@@ -1365,6 +1373,7 @@ impl App {
             }
         }
 
+        let lang = self.lang();
         if self.import_job.is_some()
             || self.export_job.is_some()
             || self.bulk_refresh_job.is_some()
@@ -1375,7 +1384,14 @@ impl App {
                 if let Some(job) = &self.import_job {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(format!("Импорт: {} из {}", job.done, job.total));
+                        ui.label(i18n::tr_fmt(
+                            lang,
+                            "status.import_progress",
+                            &[
+                                ("done", &job.done.to_string()),
+                                ("total", &job.total.to_string()),
+                            ],
+                        ));
                         ui.add(
                             egui::ProgressBar::new(job.done as f32 / job.total.max(1) as f32)
                                 .desired_width(130.),
@@ -1385,7 +1401,14 @@ impl App {
                 if let Some(job) = &self.bulk_refresh_job {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(format!("Обновление n8n: {} из {}", job.done, job.total));
+                        ui.label(i18n::tr_fmt(
+                            lang,
+                            "status.n8n_progress",
+                            &[
+                                ("done", &job.done.to_string()),
+                                ("total", &job.total.to_string()),
+                            ],
+                        ));
                         ui.add(
                             egui::ProgressBar::new(job.done as f32 / job.total.max(1) as f32)
                                 .desired_width(130.),
@@ -1395,20 +1418,20 @@ impl App {
                 if self.export_job.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Выполняется экспорт / резервное копирование…");
+                        ui.label(i18n::tr(lang, "status.exporting"));
                     });
                 }
                 if !self.secret_jobs.is_empty() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Обращение к системному хранилищу секретов…");
+                        ui.label(i18n::tr(lang, "status.secret_busy"));
                     });
                 }
                 if !self.status.is_empty() {
                     ui.horizontal(|ui| {
                         if ui
                             .small_button("×")
-                            .on_hover_text("Закрыть сообщение")
+                            .on_hover_text(i18n::tr(lang, "status.close_tip"))
                             .clicked()
                         {
                             self.status.clear();
@@ -1426,15 +1449,18 @@ impl App {
                     ui.add_space((ui.available_height() * 0.25).min(178.));
                     ui.label(egui::RichText::new("WorkStash").size(34.).strong());
                     ui.add_space(16.);
-                    ui.label("Выберите папку для новой или существующей библиотеки.");
+                    ui.label(i18n::tr(lang, "welcome.subtitle"));
                     ui.add_space(8.);
                     if ui
-                        .add(appearance::primary_button(ui, "Выбрать папку…"))
+                        .add(appearance::primary_button(
+                            ui,
+                            i18n::tr(lang, "welcome.choose_folder"),
+                        ))
                         .clicked()
                     {
                         self.start_picker(Picker::Library, ctx);
                     }
-                    let button = ui.button("Настройки…");
+                    let button = ui.button(i18n::tr(lang, "nav.settings"));
                     self.trigger(&button, Panel::Settings);
                 });
             });
@@ -1506,7 +1532,7 @@ impl App {
             )
             .show(ctx, |ui| {
                 if !wide && (self.selected.is_some() || self.draft.is_some()) {
-                    if ui.button("← К материалам").clicked() {
+                    if ui.button(i18n::tr(lang, "nav.back_to_list")).clicked() {
                         self.clear_selection();
                     }
                     ui::details::show(self, ui, ctx);
@@ -1794,6 +1820,21 @@ mod ui_tests {
         );
         assert!(app.palette.is_none());
         assert_eq!(app.selected, Some(target));
+        Ok(())
+    }
+
+    #[test]
+    fn switching_language_updates_ui_labels_live() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = App::default();
+        app.load(dir.path())?;
+        let ctx = egui::Context::default();
+        let ru_labels = catalog_frame(&mut app, &ctx, vec![]);
+        assert!(ru_labels.iter().any(|(s, _)| s == "+ Добавить"));
+        app.lang_pref = LangPreference::En;
+        let en_labels = catalog_frame(&mut app, &ctx, vec![]);
+        assert!(en_labels.iter().any(|(s, _)| s == "+ Add"));
+        assert!(en_labels.iter().any(|(s, _)| s == "All materials"));
         Ok(())
     }
 }

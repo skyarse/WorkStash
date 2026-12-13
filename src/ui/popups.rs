@@ -3,6 +3,7 @@ use crate::{
     appearance,
     catalog::Scope,
     desktop::{self, Picker},
+    i18n::{tr, tr_fmt, LangPreference},
     model::EntryKind,
     panel::Panel,
     prompt,
@@ -15,25 +16,26 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let Some(open) = app.panel else {
         return;
     };
+    let lang = app.lang();
     let bounds = open.draw(ctx, |ui| match open.kind {
         Panel::Add => {
-            ui.label(RichText::new("Создать").small());
+            ui.label(RichText::new(tr(lang, "popup.create")).small());
             for kind in [EntryKind::Note, EntryKind::Credential] {
-                if ui.button(kind.display_name()).clicked() {
+                if ui.button(kind.label(lang)).clicked() {
                     app.new_draft(kind);
                 }
             }
             ui.separator();
-            ui.label(RichText::new("Импортировать").small());
-            for (label, picker) in [
-                ("Файл…", Picker::File),
-                ("Папку…", Picker::Folder),
-                ("Из Joplin (.jex)…", Picker::Joplin),
+            ui.label(RichText::new(tr(lang, "popup.import")).small());
+            for (key, picker) in [
+                ("popup.import_file", Picker::File),
+                ("popup.import_folder", Picker::Folder),
+                ("popup.import_joplin", Picker::Joplin),
             ] {
                 if ui
                     .add_enabled(
                         app.import_job.is_none() && app.picker_job.is_none(),
-                        egui::Button::new(label),
+                        egui::Button::new(tr(lang, key)),
                     )
                     .clicked()
                 {
@@ -41,7 +43,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     app.start_picker(picker, ctx);
                 }
             }
-            if ui.button("Из n8n…").clicked() {
+            if ui.button(tr(lang, "popup.import_n8n")).clicked() {
                 app.server.get_or_insert_with(Default::default);
                 if let Some(panel) = app.panel.as_mut() {
                     panel.kind = Panel::Server;
@@ -50,40 +52,49 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Panel::Settings => {
             if let Some(a) = &mut app.appearance {
-                let r = a.settings(ui);
+                let r = a.settings(ui, lang);
+                app.report(r);
+            }
+            ui.separator();
+            ui.label(tr(lang, "popup.language"));
+            let mut chosen_lang = app.lang_pref;
+            ui.radio_value(
+                &mut chosen_lang,
+                LangPreference::System,
+                tr(lang, "popup.lang_system"),
+            );
+            ui.radio_value(&mut chosen_lang, LangPreference::Ru, "Русский");
+            ui.radio_value(&mut chosen_lang, LangPreference::En, "English");
+            if chosen_lang != app.lang_pref {
+                app.lang_pref = chosen_lang;
+                let r = chosen_lang.save_default();
                 app.report(r);
             }
             if app.library.is_some() {
                 ui.separator();
-                ui.label("Резервное копирование");
+                ui.label(tr(lang, "popup.backup_heading"));
                 if ui
                     .add_enabled(
                         app.picker_job.is_none() && app.export_job.is_none(),
-                        egui::Button::new("Создать резервную копию…"),
+                        egui::Button::new(tr(lang, "popup.backup_btn")),
                     )
                     .clicked()
                 {
                     app.panel = None;
                     app.start_picker(Picker::BackupLibrary, ctx);
                 }
-                ui.label(
-                    RichText::new(
-                        "Снимок базы и файлов сохраняется в .tar.gz без закрытия окна. Секреты из системного keyring в архив не входят.",
-                    )
-                    .small()
-                    .weak(),
-                );
+                ui.label(RichText::new(tr(lang, "popup.backup_note")).small().weak());
             }
         }
         Panel::Server => server::show(app, ui),
         Panel::Section | Panel::RenameSection => {
             let rename = open.kind == Panel::RenameSection;
             let label = if rename {
-                "Переименовать"
+                tr(lang, "popup.rename")
             } else {
-                "Создать раздел"
+                tr(lang, "popup.create_section")
             };
-            ui.label("Название раздела");
+            ui.label(tr(lang, "popup.section_name"));
             let input = ui.text_edit_singleline(&mut app.section_name);
             let button = ui.add_enabled(
                 !app.section_name.trim().is_empty(),
@@ -113,17 +124,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
         }
         Panel::DeleteSection => {
-            ui.strong("Удалить раздел?");
+            ui.strong(tr(lang, "popup.delete_section_title"));
             let busy = app.import_job.is_some();
             if busy {
                 ui.label(
-                    RichText::new("Дождитесь завершения импорта перед удалением раздела.")
+                    RichText::new(tr(lang, "popup.delete_section_busy"))
                         .small()
                         .weak(),
                 );
             } else {
                 ui.label(
-                    RichText::new("Выберите, что сделать с материалами в этом разделе:")
+                    RichText::new(tr(lang, "popup.delete_section_hint"))
                         .small()
                         .weak(),
                 );
@@ -132,7 +143,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             if ui
                 .add_enabled(
                     !busy,
-                    egui::Button::new("Переместить во «Входящие» и удалить"),
+                    egui::Button::new(tr(lang, "popup.delete_section_move")),
                 )
                 .clicked()
             {
@@ -141,13 +152,13 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             if ui
                 .add_enabled(
                     !busy,
-                    appearance::danger_button(ui, "Удалить вместе с материалами"),
+                    appearance::danger_button(ui, tr(lang, "popup.delete_section_all")),
                 )
                 .clicked()
             {
                 action = Some(true);
             }
-            if ui.button("Отмена").clicked() {
+            if ui.button(tr(lang, "editor.cancel")).clicked() {
                 app.panel = None;
             }
             if let Some(delete_entries) = action {
@@ -186,7 +197,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
         }
         Panel::Move => {
-            ui.strong("Переместить в раздел");
+            ui.strong(tr(lang, "popup.move_to_section"));
             let mut target = None;
             for (id, name) in &app.sections {
                 if ui.button(name).clicked() {
@@ -218,23 +229,28 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         Panel::DeleteEntries => {
             let count = app.deleting.len();
             ui.strong(if count == 1 {
-                "Удалить материал?".to_owned()
+                tr(lang, "popup.delete_one_title").to_owned()
             } else {
-                format!("Удалить материалы ({count})?")
+                tr_fmt(
+                    lang,
+                    "popup.delete_many_title",
+                    &[("count", &count.to_string())],
+                )
             });
             ui.label(
-                RichText::new(
-                    "Локальные копии файлов и связанные секреты будут удалены безвозвратно.",
-                )
-                .small()
-                .weak(),
+                RichText::new(tr(lang, "popup.delete_warning"))
+                    .small()
+                    .weak(),
             );
             ui.horizontal(|ui| {
-                if ui.add(appearance::danger_button(ui, "Удалить")).clicked() {
+                if ui
+                    .add(appearance::danger_button(ui, tr(lang, "popup.delete")))
+                    .clicked()
+                {
                     let ids = app.deleting.clone();
                     app.delete_selected_entries(ids, ctx);
                 }
-                if ui.button("Отмена").clicked() {
+                if ui.button(tr(lang, "editor.cancel")).clicked() {
                     app.deleting.clear();
                     app.panel = None;
                 }
@@ -244,11 +260,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             if let Some(pf) = app.prompt_fill.as_mut() {
                 ui.heading(&pf.title);
                 ui.label(
-                    RichText::new(
-                        "Заполните переменные — исходный шаблон останется без изменений.",
-                    )
-                    .small()
-                    .weak(),
+                    RichText::new(tr(lang, "popup.prompt_fill_hint"))
+                        .small()
+                        .weak(),
                 );
                 ui.add_space(4.);
                 for var in &pf.vars {
@@ -262,7 +276,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 let rendered = prompt::render_template(&pf.template, &pf.values);
                 ui.separator();
-                ui.label(RichText::new("Предпросмотр").small().weak());
+                ui.label(RichText::new(tr(lang, "popup.preview")).small().weak());
                 egui::ScrollArea::vertical()
                     .id_salt("prompt-fill-preview")
                     .max_height(160.)
@@ -274,14 +288,17 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let mut close = false;
                 ui.horizontal(|ui| {
                     if ui
-                        .add(appearance::primary_button(ui, "Скопировать результат"))
+                        .add(appearance::primary_button(
+                            ui,
+                            tr(lang, "popup.copy_result"),
+                        ))
                         .clicked()
                     {
                         ctx.copy_text(rendered.clone());
                         copied = true;
                         close = true;
                     }
-                    if ui.button("Закрыть").clicked() {
+                    if ui.button(tr(lang, "popup.close")).clicked() {
                         close = true;
                     }
                 });

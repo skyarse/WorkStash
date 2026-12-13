@@ -1,12 +1,15 @@
-use crate::app::{config_file, write_atomic};
+use crate::{
+    app::{config_file, write_atomic},
+    i18n::{tr, Lang},
+};
 use anyhow::Result;
 use eframe::egui::{self, Color32, FontId, Stroke, ThemePreference};
 use std::{fs, path::Path, sync::mpsc};
 
 const CHOICES: [(ThemePreference, &str, &str); 3] = [
-    (ThemePreference::System, "Системная", "system"),
-    (ThemePreference::Light, "Светлая", "light"),
-    (ThemePreference::Dark, "Тёмная", "dark"),
+    (ThemePreference::System, "popup.theme_system", "system"),
+    (ThemePreference::Light, "popup.theme_light", "light"),
+    (ThemePreference::Dark, "popup.theme_dark", "dark"),
 ];
 
 pub fn configure(ctx: &egui::Context) {
@@ -87,8 +90,8 @@ pub fn configure(ctx: &egui::Context) {
     });
 }
 
-pub fn primary_button(ui: &egui::Ui, label: &'static str) -> egui::Button<'static> {
-    egui::Button::new(egui::RichText::new(label).strong())
+pub fn primary_button(ui: &egui::Ui, label: &str) -> egui::Button<'static> {
+    egui::Button::new(egui::RichText::new(label.to_owned()).strong())
         .corner_radius(7)
         .fill(ui.visuals().selection.bg_fill)
 }
@@ -161,11 +164,11 @@ impl Appearance {
         }
     }
 
-    pub fn settings(&mut self, ui: &mut egui::Ui) -> Result<()> {
+    pub fn settings(&mut self, ui: &mut egui::Ui, lang: Lang) -> Result<()> {
         let mut chosen = self.preference;
-        ui.label("Тема оформления");
-        for (value, label, _) in CHOICES {
-            ui.radio_value(&mut chosen, value, label);
+        ui.label(tr(lang, "popup.theme"));
+        for (value, key, _) in CHOICES {
+            ui.radio_value(&mut chosen, value, tr(lang, key));
         }
         if chosen != self.preference {
             self.preference = chosen;

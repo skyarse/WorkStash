@@ -1,6 +1,7 @@
 use crate::{
     app::{App, SecretTask},
     desktop,
+    i18n::{tr, tr_fmt},
     remote::Resource,
 };
 use eframe::egui::{self, RichText};
@@ -10,12 +11,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.server.is_none() {
         return;
     }
+    let lang = app.lang();
 
-    ui.heading("Импорт из n8n");
+    ui.heading(tr(lang, "server.heading"));
 
     // Saved server profiles bar.
     if !app.n8n_profiles.is_empty() {
-        ui.label(RichText::new("Сохранённые серверы").small().weak());
+        ui.label(RichText::new(tr(lang, "server.saved")).small().weak());
         let mut pick_profile = None;
         let mut delete_profile = None;
         for profile in &app.n8n_profiles {
@@ -29,7 +31,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 if ui
                     .small_button("×")
-                    .on_hover_text("Удалить профиль сервера")
+                    .on_hover_text(tr(lang, "server.delete_profile_tip"))
                     .clicked()
                 {
                     delete_profile = Some(profile.id);
@@ -97,7 +99,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if let Some(p) = app.server.as_mut() {
         let imported = &app.imported_sources;
         ui.add_enabled_ui(p.job.is_none(), |ui| {
-            ui.label("Адрес сервера");
+            ui.label(tr(lang, "server.base_url"));
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut p.base)
@@ -109,7 +111,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 p.active_profile_id = None;
                 p.choices.clear();
             }
-            ui.label("API key");
+            ui.label(tr(lang, "server.api_key"));
             if ui
                 .add(
                     egui::TextEdit::singleline(&mut *p.key)
@@ -121,15 +123,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 p.active_profile_id = None;
                 p.choices.clear();
             }
-            ui.checkbox(
-                &mut p.save_profile,
-                "Запомнить сервер (ключ в системном хранилище)",
-            );
+            ui.checkbox(&mut p.save_profile, tr(lang, "server.remember"));
             if p.save_profile {
                 ui.add(
                     egui::TextEdit::singleline(&mut p.profile_name)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Название сервера (необязательно)"),
+                        .hint_text(tr(lang, "server.name_hint")),
                 );
             }
 
@@ -145,7 +144,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             });
 
             ui.horizontal_wrapped(|ui| {
-                if ui.button("Загрузить список").clicked() {
+                if ui.button(tr(lang, "server.load_list")).clicked() {
                     p.choices.clear();
                     if let Err(e) = p.start(None, ctx.clone()) {
                         error_msg = Some(format!("{e:#}"));
@@ -155,7 +154,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     && ui
                         .add_enabled(
                             !bulk_busy && !p.key.trim().is_empty(),
-                            egui::Button::new(format!("Обновить все ({matching_server_count})")),
+                            egui::Button::new(tr_fmt(
+                                lang,
+                                "server.refresh_all_count",
+                                &[("count", &matching_server_count.to_string())],
+                            )),
                         )
                         .clicked()
                 {
@@ -171,7 +174,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.add(
                     egui::TextEdit::singleline(&mut p.filter)
                         .desired_width(f32::INFINITY)
-                        .hint_text("Фильтр по названию…"),
+                        .hint_text(tr(lang, "server.filter_hint")),
                 );
                 let needle = p.filter.trim().to_lowercase();
                 let mut chosen = None;
@@ -191,9 +194,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             if ui
                                 .button(label)
                                 .on_hover_text(if is_saved {
-                                    "Уже импортировано — нажмите, чтобы обновить снапшот"
+                                    tr(lang, "server.already_imported_tip")
                                 } else {
-                                    "Сохранить локальную копию"
+                                    tr(lang, "server.save_copy_tip")
                                 })
                                 .clicked()
                             {

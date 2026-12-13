@@ -2,20 +2,22 @@ use crate::{
     app::App,
     appearance,
     catalog::{Scope, Sort},
+    i18n::{tr, tr_fmt},
     panel::Panel,
     ui::favorite_label,
 };
 use eframe::egui::{self, RichText};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let lang = app.lang();
     let title = match app.scope {
-        Scope::All => "Все материалы",
-        Scope::Favorites => "Избранное",
+        Scope::All => tr(lang, "nav.all"),
+        Scope::Favorites => tr(lang, "nav.favorites"),
         Scope::Section(id) => app
             .sections
             .iter()
             .find(|s| s.0 == id)
-            .map_or("Раздел", |s| &s.1),
+            .map_or(tr(lang, "nav.section_fallback"), |s| &s.1),
     }
     .to_owned();
 
@@ -25,13 +27,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .truncate();
         ui.add_sized([(ui.available_width() - 126.).max(40.), 34.], header)
             .on_hover_text(&title);
-        let button = ui.add_sized([112., 34.], appearance::primary_button(ui, "+ Добавить"));
+        let button = ui.add_sized(
+            [112., 34.],
+            appearance::primary_button(ui, tr(lang, "catalog.add")),
+        );
         app.trigger(&button, Panel::Add);
     });
 
     if app.scope.section().is_some_and(|id| id != 1) {
         ui.horizontal_wrapped(|ui| {
-            let rename_btn = ui.small_button("Переименовать раздел…");
+            let rename_btn = ui.small_button(tr(lang, "catalog.rename_section"));
             if rename_btn.clicked() {
                 app.section_name = title.clone();
             }
@@ -40,9 +45,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let del_btn = ui
                 .add_enabled(
                     app.import_job.is_none(),
-                    egui::Button::new("Удалить раздел…").small(),
+                    egui::Button::new(tr(lang, "catalog.delete_section")).small(),
                 )
-                .on_disabled_hover_text("Дождитесь завершения импорта");
+                .on_disabled_hover_text(tr(lang, "catalog.wait_import"));
             app.trigger(&del_btn, Panel::DeleteSection);
         });
     }
@@ -54,7 +59,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.add_sized(
                     [(ui.available_width() - 36.).max(70.), 33.],
                     egui::TextEdit::singleline(&mut app.query)
-                        .hint_text("Поиск по названию, содержимому и тегам")
+                        .hint_text(tr(lang, "catalog.search_hint"))
                         .background_color(ui.visuals().window_fill)
                         .margin(egui::vec2(10., 6.)),
                 )
@@ -69,7 +74,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 !app.query.is_empty(),
                 egui::Button::new("×").min_size(egui::vec2(29., 30.)),
             )
-            .on_hover_text("Очистить поиск")
+            .on_hover_text(tr(lang, "catalog.clear_search"))
             .clicked()
         {
             app.query.clear();
@@ -81,7 +86,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if !app.catalog_view.kinds.is_empty() {
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(app.kind_filter.is_none(), "Все")
+                .selectable_label(app.kind_filter.is_none(), tr(lang, "catalog.all_kinds"))
                 .clicked()
             {
                 app.kind_filter = None;
@@ -89,7 +94,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let kinds = app.catalog_view.kinds.clone();
             for kind in kinds {
                 if ui
-                    .selectable_label(app.kind_filter == Some(kind), kind.tab_name())
+                    .selectable_label(app.kind_filter == Some(kind), kind.tab_label(lang))
                     .clicked()
                 {
                     app.kind_filter = Some(kind);
@@ -101,13 +106,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.separator();
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt("catalog-sort")
-            .selected_text(app.sort.label())
+            .selected_text(app.sort.label_for(lang))
             .show_ui(ui, |ui| {
                 for order in Sort::OPTIONS {
-                    ui.selectable_value(&mut app.sort, order, order.label());
+                    ui.selectable_value(&mut app.sort, order, order.label_for(lang));
                 }
             });
-        if ui.selectable_label(app.selecting, "Выбрать").clicked() {
+        if ui
+            .selectable_label(app.selecting, tr(lang, "catalog.select"))
+            .clicked()
+        {
             app.selecting = !app.selecting;
             app.marked.clear();
         }
@@ -119,7 +127,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             let mut all = count > 0 && app.marked.len() == count;
             if ui
-                .add_enabled(count > 0, egui::Checkbox::new(&mut all, "Все в списке"))
+                .add_enabled(
+                    count > 0,
+                    egui::Checkbox::new(&mut all, tr(lang, "catalog.select_all")),
+                )
                 .changed()
             {
                 app.marked.clear();
@@ -132,16 +143,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     );
                 }
             }
+            let marked_str = app.marked.len().to_string();
             let move_btn = ui.add_enabled(
                 !app.marked.is_empty(),
-                egui::Button::new(format!("Переместить… ({})", app.marked.len())),
+                egui::Button::new(tr_fmt(
+                    lang,
+                    "catalog.move_count",
+                    &[("count", &marked_str)],
+                )),
             );
             if move_btn.clicked() {
                 app.moving = app.marked.iter().copied().collect();
             }
             app.trigger(&move_btn, Panel::Move);
 
-            let del_label = format!("Удалить… ({})", app.marked.len());
+            let del_label = tr_fmt(lang, "catalog.delete_count", &[("count", &marked_str)]);
             let del_btn = ui.add_enabled(
                 !app.marked.is_empty(),
                 appearance::danger_button(ui, &del_label),
@@ -153,19 +169,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     } else if count > 0 {
         ui.label(
-            RichText::new(format!("Материалы · {count}"))
-                .small()
-                .color(appearance::secondary_text(ui)),
+            RichText::new(tr_fmt(
+                lang,
+                "catalog.materials_count",
+                &[("count", &count.to_string())],
+            ))
+            .small()
+            .color(appearance::secondary_text(ui)),
         );
     }
 
     if count == 0 {
-        let message = if !app.query.trim().is_empty() {
-            "Ничего не найдено. Попробуйте изменить запрос."
+        let message = if !app.query.trim().is_empty() || app.tag_filter.is_some() {
+            tr(lang, "catalog.empty_search")
         } else if app.scope == Scope::Favorites {
-            "Откройте материал и добавьте его в избранное."
+            tr(lang, "catalog.empty_favorites")
         } else {
-            "Перетащите сюда файл или папку либо создайте запись."
+            tr(lang, "catalog.empty_default")
         };
         ui.vertical_centered(|ui| {
             ui.add_space(48.);
@@ -203,7 +223,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 }
                             }
                         }
-                        let kind = entry_kind.display_name();
+                        let kind = entry_kind.label(lang);
                         let metadata = if entry_fav {
                             format!("★  {kind}")
                         } else {
@@ -232,17 +252,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                         let row_for_menu = row_resp.clone();
                         row_resp.on_hover_text(&entry_title).context_menu(|ui| {
-                            if ui.button(favorite_label(entry_fav)).clicked() {
+                            if ui.button(favorite_label(lang, entry_fav)).clicked() {
                                 favorite_idx = Some(index);
                                 ui.close_menu();
                             }
-                            if entry_kind.is_text() && ui.button("Скопировать текст").clicked()
+                            if entry_kind.is_text()
+                                && ui.button(tr(lang, "catalog.copy_text")).clicked()
                             {
                                 copy_body_id = Some(entry_id);
                                 ui.close_menu();
                             }
                             ui.separator();
-                            if ui.button("Удалить…").clicked() {
+                            if ui.button(tr(lang, "catalog.delete_ellipsis")).clicked() {
                                 delete_one = Some((entry_id, row_for_menu.clone()));
                                 ui.close_menu();
                             }

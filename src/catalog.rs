@@ -1,4 +1,7 @@
-use crate::model::{EntryKind, EntrySummary};
+use crate::{
+    i18n::{tr, Lang},
+    model::{EntryKind, EntrySummary},
+};
 use std::collections::{BTreeSet, HashSet};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -38,13 +41,14 @@ pub enum Sort {
 impl Sort {
     pub const OPTIONS: [Self; 4] = [Self::Updated, Self::Newest, Self::Oldest, Self::Title];
 
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Updated => "Сначала обновлённые",
-            Self::Newest => "Сначала новые",
-            Self::Oldest => "Сначала старые",
-            Self::Title => "По названию",
-        }
+    pub fn label_for(self, lang: Lang) -> &'static str {
+        let key = match self {
+            Self::Updated => "sort.updated",
+            Self::Newest => "sort.newest",
+            Self::Oldest => "sort.oldest",
+            Self::Title => "sort.title",
+        };
+        tr(lang, key)
     }
 }
 

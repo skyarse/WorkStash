@@ -1,4 +1,7 @@
-use crate::library::asset_path;
+use crate::{
+    i18n::{tr, tr_fmt, Lang},
+    library::asset_path,
+};
 use anyhow::{Context, Result};
 use eframe::egui;
 use serde_json::Value;
@@ -117,12 +120,13 @@ impl Table {
     }
 
     /// Render the table viewer. Returns `Some(cell_text)` when the user clicks a cell to copy.
-    pub fn show(&mut self, ui: &mut egui::Ui) -> Option<String> {
+    pub fn show(&mut self, ui: &mut egui::Ui, lang: Lang) -> Option<String> {
         let mut copied = None;
         ui.horizontal(|ui| {
             let edit = ui.add_sized(
                 [(ui.available_width() - 34.).max(80.), 28.],
-                egui::TextEdit::singleline(&mut self.filter).hint_text("Фильтр по строкам…"),
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text(tr(lang, "table.filter_hint")),
             );
             if edit.changed() {
                 let q = self.filter.clone();
@@ -130,7 +134,7 @@ impl Table {
             }
             if ui
                 .add_enabled(!self.filter.is_empty(), egui::Button::new("×"))
-                .on_hover_text("Сбросить фильтр")
+                .on_hover_text(tr(lang, "table.clear_filter"))
                 .clicked()
             {
                 self.filter.clear();
@@ -149,20 +153,25 @@ impl Table {
 
         ui.horizontal_wrapped(|ui| {
             if total == 0 {
-                ui.label("Нет строк");
+                ui.label(tr(lang, "table.no_rows"));
             } else {
-                ui.label(format!(
-                    "Строки {}–{} из {} (всего {})",
-                    first + 1,
-                    last,
-                    total,
-                    self.rows.len()
+                ui.label(tr_fmt(
+                    lang,
+                    "table.rows_range",
+                    &[
+                        ("first", &(first + 1).to_string()),
+                        ("last", &last.to_string()),
+                        ("total", &total.to_string()),
+                        ("all", &self.rows.len().to_string()),
+                    ],
                 ));
             }
             if self.truncated {
                 ui.label(
-                    egui::RichText::new(format!(
-                        "Показаны первые {MAX_PREVIEW_ROWS} строк — откройте файл для полного просмотра"
+                    egui::RichText::new(tr_fmt(
+                        lang,
+                        "table.truncated",
+                        &[("limit", &MAX_PREVIEW_ROWS.to_string())],
                     ))
                     .small()
                     .weak(),
@@ -170,13 +179,13 @@ impl Table {
             }
             if self.page > 0 || has_next {
                 if ui
-                    .add_enabled(self.page > 0, egui::Button::new("Назад"))
+                    .add_enabled(self.page > 0, egui::Button::new(tr(lang, "table.prev")))
                     .clicked()
                 {
                     self.page -= 1;
                 }
                 if ui
-                    .add_enabled(has_next, egui::Button::new("Далее"))
+                    .add_enabled(has_next, egui::Button::new(tr(lang, "table.next")))
                     .clicked()
                 {
                     self.page += 1;
@@ -202,7 +211,7 @@ impl Table {
                             for cell in row {
                                 let resp = ui
                                     .add(egui::Label::new(cell).wrap().sense(egui::Sense::click()))
-                                    .on_hover_text("Нажмите, чтобы скопировать значение");
+                                    .on_hover_text(tr(lang, "table.copy_cell_tip"));
                                 if resp.clicked() && !cell.is_empty() {
                                     copied = Some(cell.clone());
                                 }

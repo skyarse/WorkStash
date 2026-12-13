@@ -1,36 +1,44 @@
-use crate::{app::App, appearance, catalog::Scope, library, model::EntryKind};
+use crate::{
+    app::App,
+    appearance,
+    catalog::Scope,
+    i18n::{tr, tr_fmt},
+    library,
+    model::EntryKind,
+};
 use eframe::egui::{self, RichText};
 use std::time::Instant;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let lang = app.lang();
     let Some(d) = app.draft.as_mut() else {
         return;
     };
 
-    let heading = match (d.id.is_some(), d.kind) {
-        (false, EntryKind::Credential) => "Новая карточка доступа",
-        (true, EntryKind::Credential) => "Редактирование доступа",
-        (false, _) => "Новая текстовая запись",
-        (true, _) => "Редактирование записи",
+    let heading_key = match (d.id.is_some(), d.kind) {
+        (false, EntryKind::Credential) => "editor.new_credential",
+        (true, EntryKind::Credential) => "editor.edit_credential",
+        (false, _) => "editor.new_text",
+        (true, _) => "editor.edit_text",
     };
-    ui.heading(heading);
+    ui.heading(tr(lang, heading_key));
 
     let mut discard_clicked = false;
     if d.restored {
         ui.horizontal_wrapped(|ui| {
             ui.label(
-                RichText::new("Восстановлен несохранённый черновик")
+                RichText::new(tr(lang, "editor.restored_banner"))
                     .small()
                     .color(appearance::secondary_text(ui)),
             );
-            if ui.small_button("Сбросить черновик").clicked() {
+            if ui.small_button(tr(lang, "editor.discard_draft")).clicked() {
                 discard_clicked = true;
             }
         });
     }
 
     let mut changed = false;
-    ui.label("Название");
+    ui.label(tr(lang, "editor.title"));
     changed |= ui
         .add(egui::TextEdit::singleline(&mut d.title).desired_width(f32::INFINITY))
         .changed();
@@ -38,7 +46,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         if matches!(d.kind, EntryKind::Note | EntryKind::Prompt) {
             let mut prompt = d.kind == EntryKind::Prompt;
-            if ui.checkbox(&mut prompt, "Промпт").changed() {
+            if ui
+                .checkbox(&mut prompt, tr(lang, "editor.prompt_checkbox"))
+                .changed()
+            {
                 d.kind = if prompt {
                     EntryKind::Prompt
                 } else {
@@ -54,7 +65,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .map(|(_, name)| name.as_str())
             .unwrap_or("Входящие");
         egui::ComboBox::from_id_salt("editor-section")
-            .selected_text(format!("Раздел: {current_section}"))
+            .selected_text(tr_fmt(
+                lang,
+                "editor.section_prefix",
+                &[("name", current_section)],
+            ))
             .show_ui(ui, |ui| {
                 for (id, name) in &app.sections {
                     changed |= ui.selectable_value(&mut d.section, *id, name).changed();
@@ -62,19 +77,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             });
     });
 
-    ui.label("Теги");
+    ui.label(tr(lang, "editor.tags"));
     changed |= ui
         .add(
             egui::TextEdit::singleline(&mut d.tags)
                 .desired_width(f32::INFINITY)
-                .hint_text("через запятую или пробел, например: ai, linux"),
+                .hint_text(tr(lang, "editor.tags_hint")),
         )
         .changed();
 
     ui.label(if d.kind == EntryKind::Credential {
-        "Описание доступа (секрет хранится отдельно в системном хранилище)"
+        tr(lang, "editor.body_credential")
     } else {
-        "Текст (поддерживается Markdown)"
+        tr(lang, "editor.body_markdown")
     });
 
     let editor_height = (ui.available_height() - 48.).max(160.);
@@ -103,15 +118,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         save_clicked = ui
             .add_enabled(
                 !d.title.trim().is_empty(),
-                appearance::primary_button(ui, "Сохранить"),
+                appearance::primary_button(ui, tr(lang, "editor.save")),
             )
             .clicked();
-        if ui.button("Отмена").clicked() {
+        if ui.button(tr(lang, "editor.cancel")).clicked() {
             cancel_clicked = true;
         }
         if !d.restored
             && (d.dirty_since.is_some() || !d.title.is_empty() || !d.body.is_empty())
-            && ui.button("Сбросить черновик").clicked()
+            && ui.button(tr(lang, "editor.discard_draft")).clicked()
         {
             discard_clicked = true;
         }

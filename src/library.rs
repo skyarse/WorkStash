@@ -546,12 +546,20 @@ impl Library {
             }
         }
 
-        // Localized kind labels.
+        // Localized kind labels (both English and Russian).
         let lower = query.to_lowercase();
         for kind in EntryKind::ALL {
             if kind.as_db_str().contains(&lower)
                 || kind.display_name().to_lowercase().contains(&lower)
                 || kind.tab_name().to_lowercase().contains(&lower)
+                || kind
+                    .label(crate::i18n::Lang::En)
+                    .to_lowercase()
+                    .contains(&lower)
+                || kind
+                    .tab_label(crate::i18n::Lang::En)
+                    .to_lowercase()
+                    .contains(&lower)
             {
                 let mut stmt = self.db.prepare("SELECT id FROM entries WHERE kind = ?")?;
                 let rows = stmt.query_map([kind.as_db_str()], |r| r.get::<_, i64>(0))?;

@@ -1,4 +1,4 @@
-use crate::{app::App, appearance, catalog::Scope};
+use crate::{app::App, appearance, catalog::Scope, i18n::tr};
 use eframe::egui::{self, Align2, RichText};
 
 const MAX_RESULTS: usize = 50;
@@ -25,6 +25,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if app.palette.is_none() {
         return;
     }
+    let lang = app.lang();
 
     let close_key = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     if close_key {
@@ -117,9 +118,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     let edit = ui.add(
                         egui::TextEdit::singleline(&mut p.query)
                             .desired_width(f32::INFINITY)
-                            .hint_text(
-                                "Быстрый переход… (Enter — открыть, Shift+Enter — скопировать)",
-                            ),
+                            .hint_text(tr(lang, "palette.hint")),
                     );
                     if p.just_opened {
                         edit.request_focus();
@@ -127,7 +126,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                     ui.add_space(6.);
                     if p.results.is_empty() {
-                        ui.label(RichText::new("Ничего не найдено").weak());
+                        ui.label(RichText::new(tr(lang, "palette.empty")).weak());
                     } else {
                         egui::ScrollArea::vertical()
                             .id_salt("palette-results")
@@ -136,7 +135,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 for (row_pos, &entry_idx) in p.results.iter().enumerate() {
                                     let entry = &app.entries[entry_idx];
                                     let selected = row_pos == p.selected;
-                                    let mut meta = entry.kind.display_name().to_owned();
+                                    let mut meta = entry.kind.label(lang).to_owned();
                                     if !entry.tags.is_empty() {
                                         meta.push_str("  ");
                                         for (ti, tag) in entry.tags.iter().take(3).enumerate() {
@@ -170,13 +169,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                     ui.add_space(4.);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "↑↓ выбор · Enter открыть · Shift+Enter скопировать · Esc закрыть",
-                            )
-                            .small()
-                            .weak(),
-                        );
+                        ui.label(RichText::new(tr(lang, "palette.footer")).small().weak());
                     });
                 })
         });

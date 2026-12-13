@@ -1,3 +1,4 @@
+use crate::i18n::{tr, Lang};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -58,34 +59,44 @@ impl EntryKind {
         }
     }
 
+    pub fn label(self, lang: Lang) -> &'static str {
+        let key = match self {
+            Self::Note => "kind.note",
+            Self::Prompt => "kind.prompt",
+            Self::Credential => "kind.credential",
+            Self::Joplin => "kind.joplin",
+            Self::Workflow => "kind.workflow",
+            Self::Table => "kind.table",
+            Self::Skill => "kind.skill",
+            Self::Folder => "kind.folder",
+            Self::Document => "kind.document",
+            Self::File => "kind.file",
+        };
+        tr(lang, key)
+    }
+
+    pub fn tab_label(self, lang: Lang) -> &'static str {
+        let key = match self {
+            Self::Note => "tab.note",
+            Self::Prompt => "tab.prompt",
+            Self::Credential => "tab.credential",
+            Self::Joplin => "tab.joplin",
+            Self::Workflow => "tab.workflow",
+            Self::Table => "tab.table",
+            Self::Skill => "tab.skill",
+            Self::Folder => "tab.folder",
+            Self::Document => "tab.document",
+            Self::File => "tab.file",
+        };
+        tr(lang, key)
+    }
+
     pub fn display_name(self) -> &'static str {
-        match self {
-            Self::Note => "Текстовая запись",
-            Self::Prompt => "Промпт",
-            Self::Credential => "Карточка доступа",
-            Self::Joplin => "Joplin",
-            Self::Workflow => "Workflow",
-            Self::Table => "Таблица",
-            Self::Skill => "Навык",
-            Self::Folder => "Папка",
-            Self::Document => "Документ",
-            Self::File => "Файл",
-        }
+        self.label(Lang::Ru)
     }
 
     pub fn tab_name(self) -> &'static str {
-        match self {
-            Self::Note => "Текстовые записи",
-            Self::Prompt => "Промпты",
-            Self::Credential => "Доступы",
-            Self::Joplin => "Joplin",
-            Self::Workflow => "Workflow",
-            Self::Table => "Таблицы",
-            Self::Skill => "Навыки",
-            Self::Folder => "Папки",
-            Self::Document => "Документы",
-            Self::File => "Файлы",
-        }
+        self.tab_label(Lang::Ru)
     }
 
     pub fn is_text(self) -> bool {

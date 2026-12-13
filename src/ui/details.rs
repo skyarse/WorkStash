@@ -3,6 +3,7 @@ use crate::{
     appearance,
     catalog::Scope,
     desktop::{self, Picker},
+    i18n::{tr, tr_fmt},
     joplin,
     library::asset_path,
     model::EntryKind,
@@ -23,10 +24,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         return;
     }
 
+    let lang = app.lang();
     if app.selected_detail.is_none() {
         ui.vertical_centered(|ui| {
             ui.add_space(108.);
-            ui.label(RichText::new("Выберите материал").size(18.).strong());
+            ui.label(
+                RichText::new(tr(lang, "details.select_prompt"))
+                    .size(18.)
+                    .strong(),
+            );
         });
         return;
     }
@@ -40,13 +46,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             .iter()
             .find(|(sid, _)| *sid == entry.section)
             .map(|(_, name)| name.as_str())
-            .unwrap_or("Раздел");
+            .unwrap_or(tr(lang, "nav.section_fallback"));
         ui.horizontal(|ui| {
-            if !app.nav_history.is_empty() && ui.small_button("← Назад").clicked() {
+            if !app.nav_history.is_empty() && ui.small_button(tr(lang, "nav.back")).clicked() {
                 back_clicked = true;
             }
             ui.label(
-                RichText::new(format!("{}  /  {section_name}", entry.kind.display_name())).weak(),
+                RichText::new(format!("{}  /  {section_name}", entry.kind.label(lang))).weak(),
             );
         });
         ui.heading(&entry.title);
@@ -77,6 +83,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
 /// Returns `true` when the editor was opened and the caller should stop rendering details.
 fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
+    let lang = app.lang();
     let mut open_editor = false;
     let mut open_item = false;
     let mut show_in_folder = false;
@@ -112,16 +119,21 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
     ui.horizontal_wrapped(|ui| {
         if is_html {
             open_html = ui
-                .add(appearance::primary_button(ui, "Открыть HTML в браузере"))
+                .add(appearance::primary_button(
+                    ui,
+                    tr(lang, "details.open_html"),
+                ))
                 .clicked();
         } else if has_prompt_vars {
-            prompt_fill_btn =
-                Some(ui.add(appearance::primary_button(ui, "Заполнить и скопировать")));
+            prompt_fill_btn = Some(ui.add(appearance::primary_button(
+                ui,
+                tr(lang, "details.fill_copy"),
+            )));
         } else if has_asset {
             let label = if matches!(kind, EntryKind::Folder | EntryKind::Skill) {
-                "Открыть папку"
+                tr(lang, "details.open_folder")
             } else {
-                "Открыть файл"
+                tr(lang, "details.open_file")
             };
             open_item = ui.add(appearance::primary_button(ui, label)).clicked();
         }
@@ -130,19 +142,19 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
             && ui
                 .add_enabled(
                     app.picker_job.is_none() && app.export_job.is_none(),
-                    egui::Button::new("Экспортировать скилл…"),
+                    egui::Button::new(tr(lang, "details.export_skill")),
                 )
                 .clicked()
         {
             export_skill = true;
         }
-        if kind.is_editable() && ui.button("Редактировать").clicked() {
+        if kind.is_editable() && ui.button(tr(lang, "details.edit")).clicked() {
             open_editor = true;
         }
         if is_n8n_remote {
             if ui
-                .button("Обновить из n8n")
-                .on_hover_text("Загрузить свежий снапшот с сервера n8n")
+                .button(tr(lang, "details.refresh_n8n"))
+                .on_hover_text(tr(lang, "details.refresh_n8n_tip"))
                 .clicked()
             {
                 refresh_n8n = true;
@@ -150,9 +162,9 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
             if ui
                 .add_enabled(
                     app.bulk_refresh_job.is_none(),
-                    egui::Button::new("Обновить все с сервера"),
+                    egui::Button::new(tr(lang, "details.refresh_all_server")),
                 )
-                .on_hover_text("Обновить все импортированные записи с этого сервера n8n")
+                .on_hover_text(tr(lang, "details.refresh_all_server_tip"))
                 .clicked()
             {
                 refresh_n8n_all = true;
@@ -160,9 +172,9 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
         }
         if kind.is_text() {
             let copy_label = if kind == EntryKind::Prompt {
-                "Копировать"
+                tr(lang, "details.copy")
             } else {
-                "Скопировать текст"
+                tr(lang, "catalog.copy_text")
             };
             if ui.button(copy_label).clicked() {
                 copy_text = true;
@@ -182,7 +194,7 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
             && ui
                 .add_enabled(
                     app.picker_job.is_none() && app.export_job.is_none(),
-                    egui::Button::new("Экспорт…"),
+                    egui::Button::new(tr(lang, "details.export")),
                 )
                 .clicked()
         {
@@ -190,20 +202,23 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
         }
         if kind.supports_markdown() {
             let label = if app.raw_text_view {
-                "Оформление"
+                tr(lang, "details.view_formatted")
             } else {
-                "Исходный текст"
+                tr(lang, "details.view_raw")
             };
             if ui.button(label).clicked() {
                 app.raw_text_view = !app.raw_text_view;
             }
         }
-        toggle_fav = ui.button(favorite_label(favorite)).clicked();
-        mover = Some(ui.button("Переместить…"));
+        toggle_fav = ui.button(favorite_label(lang, favorite)).clicked();
+        mover = Some(ui.button(tr(lang, "details.move")));
         if has_asset {
-            show_in_folder = ui.button("В файловом менеджере").clicked();
+            show_in_folder = ui.button(tr(lang, "details.show_in_fm")).clicked();
         }
-        deleter = Some(ui.add(appearance::danger_button(ui, "Удалить…")));
+        deleter = Some(ui.add(appearance::danger_button(
+            ui,
+            tr(lang, "catalog.delete_ellipsis"),
+        )));
     });
 
     if open_editor {
@@ -356,6 +371,7 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
 
 /// Returns `true` when navigation occurred and the caller should stop rendering the previous entry.
 fn show_credential_panel(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
+    let lang = app.lang();
     let token = {
         let detail = app.selected_detail.as_ref().unwrap();
         if detail.summary.kind != EntryKind::Credential {
@@ -365,18 +381,18 @@ fn show_credential_panel(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) 
     };
 
     ui.separator();
-    ui.label("Секрет в системном хранилище");
+    ui.label(tr(lang, "details.secret_heading"));
     ui.add(
         egui::TextEdit::singleline(&mut *app.secret)
             .password(true)
-            .hint_text("Новое значение"),
+            .hint_text(tr(lang, "details.secret_hint")),
     );
     let busy = app.has_credential_secret_job();
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(
                 !busy && !app.secret.is_empty(),
-                egui::Button::new("Сохранить секрет"),
+                egui::Button::new(tr(lang, "details.save_secret")),
             )
             .clicked()
         {
@@ -389,7 +405,7 @@ fn show_credential_panel(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) 
                 )));
         }
         if ui
-            .add_enabled(!busy, egui::Button::new("Скопировать сохранённый секрет"))
+            .add_enabled(!busy, egui::Button::new(tr(lang, "details.copy_secret")))
             .clicked()
         {
             app.secret_jobs
@@ -401,9 +417,9 @@ fn show_credential_panel(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) 
     });
 
     ui.separator();
-    ui.label("Workflow с этим именем credential");
+    ui.label(tr(lang, "details.linked_workflows"));
     if app.linked_workflows.is_empty() {
-        ui.label(RichText::new("Совпадений не найдено").small().weak());
+        ui.label(RichText::new(tr(lang, "details.no_matches")).small().weak());
         return false;
     }
 
@@ -462,6 +478,7 @@ fn show_workflow_credentials(app: &mut App, ui: &mut egui::Ui) -> bool {
 }
 
 fn show_tags_bar(app: &mut App, ui: &mut egui::Ui) {
+    let lang = app.lang();
     let (entry_id, mut tags) = {
         let Some(detail) = app.selected_detail.as_ref() else {
             return;
@@ -482,18 +499,23 @@ fn show_tags_bar(app: &mut App, ui: &mut egui::Ui) {
                 .is_some_and(|t| t.eq_ignore_ascii_case(tag));
             if ui
                 .selectable_label(active, format!("#{tag}"))
-                .on_hover_text("Фильтровать по тегу")
+                .on_hover_text(tr(lang, "details.tag_filter_tip"))
                 .clicked()
             {
                 filter_tag = Some(tag.clone());
             }
-            if ui.small_button("×").on_hover_text("Убрать тег").clicked() {
+            if ui
+                .small_button("×")
+                .on_hover_text(tr(lang, "details.tag_remove_tip"))
+                .clicked()
+            {
                 remove_idx = Some(idx);
             }
         }
         let edit = ui.add_sized(
             [115., 24.],
-            egui::TextEdit::singleline(&mut app.new_tag_input).hint_text("+ тег…"),
+            egui::TextEdit::singleline(&mut app.new_tag_input)
+                .hint_text(tr(lang, "details.tag_add_hint")),
         );
         if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             add_submitted = true;
@@ -576,6 +598,7 @@ fn default_export_filename(title: &str, kind: EntryKind, asset: Option<&str>) ->
 }
 
 fn show_revisions(app: &mut App, ui: &mut egui::Ui) {
+    let lang = app.lang();
     let mut rollback_id: Option<(i64, i64)> = None;
     {
         let Some(detail) = app.selected_detail.as_ref() else {
@@ -586,28 +609,32 @@ fn show_revisions(app: &mut App, ui: &mut egui::Ui) {
         }
         let entry_id = detail.summary.id;
         ui.separator();
-        egui::CollapsingHeader::new(format!("История версий ({})", detail.revisions.len()))
-            .default_open(false)
-            .show(ui, |ui| {
-                for rev in &detail.revisions {
-                    ui.horizontal_wrapped(|ui| {
-                        let ts = format_utc_timestamp(rev.created_at);
-                        let label = if rev.diff_summary.is_empty() {
-                            format!("{ts} · {}", rev.title)
-                        } else {
-                            format!("{ts} · {} · {}", rev.title, rev.diff_summary)
-                        };
-                        ui.label(
-                            RichText::new(label)
-                                .small()
-                                .color(appearance::secondary_text(ui)),
-                        );
-                        if ui.small_button("Откатить").clicked() {
-                            rollback_id = Some((entry_id, rev.id));
-                        }
-                    });
-                }
-            });
+        egui::CollapsingHeader::new(tr_fmt(
+            lang,
+            "details.revisions",
+            &[("count", &detail.revisions.len().to_string())],
+        ))
+        .default_open(false)
+        .show(ui, |ui| {
+            for rev in &detail.revisions {
+                ui.horizontal_wrapped(|ui| {
+                    let ts = format_utc_timestamp(rev.created_at);
+                    let label = if rev.diff_summary.is_empty() {
+                        format!("{ts} · {}", rev.title)
+                    } else {
+                        format!("{ts} · {} · {}", rev.title, rev.diff_summary)
+                    };
+                    ui.label(
+                        RichText::new(label)
+                            .small()
+                            .color(appearance::secondary_text(ui)),
+                    );
+                    if ui.small_button(tr(lang, "details.rollback")).clicked() {
+                        rollback_id = Some((entry_id, rev.id));
+                    }
+                });
+            }
+        });
     }
     if let Some((entry_id, rev_id)) = rollback_id {
         let res = app
@@ -628,7 +655,6 @@ fn format_utc_timestamp(secs: i64) -> String {
     let rem = secs.rem_euclid(86_400);
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
-    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm).
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = (z - era * 146_097) as u64;
@@ -643,6 +669,7 @@ fn format_utc_timestamp(secs: i64) -> String {
 }
 
 fn show_skill_meta(app: &mut App, ui: &mut egui::Ui) {
+    let lang = app.lang();
     let mut open_rel: Option<String> = None;
     {
         let Some(detail) = app.selected_detail.as_ref() else {
@@ -657,7 +684,11 @@ fn show_skill_meta(app: &mut App, ui: &mut egui::Ui) {
         ui.separator();
         if let Some(name) = &skill.name {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Навык:").small().weak());
+                ui.label(
+                    RichText::new(tr(lang, "details.skill_label"))
+                        .small()
+                        .weak(),
+                );
                 ui.strong(name);
             });
         }
@@ -672,20 +703,24 @@ fn show_skill_meta(app: &mut App, ui: &mut egui::Ui) {
             );
         }
         if !skill.files.is_empty() {
-            egui::CollapsingHeader::new(format!("Файлы навыка ({})", skill.files.len()))
-                .default_open(false)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .max_height(150.)
-                        .id_salt("skill-files")
-                        .show(ui, |ui| {
-                            for rel in &skill.files {
-                                if ui.link(rel).clicked() {
-                                    open_rel = Some(rel.clone());
-                                }
+            egui::CollapsingHeader::new(tr_fmt(
+                lang,
+                "details.skill_files",
+                &[("count", &skill.files.len().to_string())],
+            ))
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(150.)
+                    .id_salt("skill-files")
+                    .show(ui, |ui| {
+                        for rel in &skill.files {
+                            if ui.link(rel).clicked() {
+                                open_rel = Some(rel.clone());
                             }
-                        });
-                });
+                        }
+                    });
+            });
         }
     }
     if let Some(rel) = open_rel {
@@ -707,6 +742,7 @@ fn show_skill_meta(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn show_joplin_meta(app: &mut App, ui: &mut egui::Ui) {
+    let lang = app.lang();
     let mut open_att: Option<(String, bool)> = None;
     {
         let Some(jmeta) = app.selected_detail.as_ref().and_then(|d| d.joplin.as_ref()) else {
@@ -715,45 +751,46 @@ fn show_joplin_meta(app: &mut App, ui: &mut egui::Ui) {
         if jmeta.is_todo {
             ui.separator();
             let status = if jmeta.todo_completed {
-                "☑ Выполнено"
+                tr(lang, "details.todo_done")
             } else {
-                "☐ Задача"
+                tr(lang, "details.todo_open")
             };
             ui.strong(status);
         }
         if jmeta.is_encrypted {
-            ui.label(
-                RichText::new(
-                    "Заметка зашифрована. Разблокируйте её в Joplin и экспортируйте повторно.",
-                )
-                .weak(),
-            );
+            ui.label(RichText::new(tr(lang, "details.encrypted_note")).weak());
         }
         if !jmeta.attachments.is_empty() {
-            egui::CollapsingHeader::new(format!("Вложения ({})", jmeta.attachments.len()))
-                .default_open(false)
-                .show(ui, |ui| {
-                    for att in &jmeta.attachments {
-                        ui.horizontal(|ui| {
-                            ui.label(&att.filename);
-                            if let Some(rel) = &att.asset {
-                                if ui.small_button("Открыть").clicked() {
-                                    open_att = Some((rel.clone(), false));
-                                }
-                                if ui.small_button("Папка").clicked() {
-                                    open_att = Some((rel.clone(), true));
-                                }
-                            } else {
-                                ui.label(
-                                    RichText::new("файл отсутствует в экспорте").small().weak(),
-                                );
+            egui::CollapsingHeader::new(tr_fmt(
+                lang,
+                "details.attachments",
+                &[("count", &jmeta.attachments.len().to_string())],
+            ))
+            .default_open(false)
+            .show(ui, |ui| {
+                for att in &jmeta.attachments {
+                    ui.horizontal(|ui| {
+                        ui.label(&att.filename);
+                        if let Some(rel) = &att.asset {
+                            if ui.small_button(tr(lang, "details.open")).clicked() {
+                                open_att = Some((rel.clone(), false));
                             }
-                        });
-                    }
-                });
+                            if ui.small_button(tr(lang, "details.folder")).clicked() {
+                                open_att = Some((rel.clone(), true));
+                            }
+                        } else {
+                            ui.label(
+                                RichText::new(tr(lang, "details.missing_attachment"))
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                    });
+                }
+            });
         }
         if !jmeta.props.is_empty() {
-            egui::CollapsingHeader::new("Поля заметки")
+            egui::CollapsingHeader::new(tr(lang, "details.note_fields"))
                 .default_open(false)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
@@ -787,6 +824,7 @@ fn show_joplin_meta(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn show_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let lang = app.lang();
     let (id, kind, asset_rel) = {
         let detail = app.selected_detail.as_ref().unwrap();
         (
@@ -806,18 +844,22 @@ fn show_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 TableState::Loading { .. } => {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Загрузка таблицы…");
+                        ui.label(tr(lang, "details.loading_table"));
                     });
                 }
                 TableState::Ready { result, .. } => match result {
                     Ok(table) => {
-                        if let Some(cell) = table.show(ui) {
+                        if let Some(cell) = table.show(ui, lang) {
                             ctx.copy_text(cell);
                             app.status = "Значение ячейки скопировано".into();
                         }
                     }
                     Err(err) => {
-                        ui.label(format!("Не удалось прочитать таблицу: {err:#}"));
+                        ui.label(tr_fmt(
+                            lang,
+                            "details.table_error",
+                            &[("err", &format!("{err:#}"))],
+                        ));
                     }
                 },
             });
@@ -827,11 +869,9 @@ fn show_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
     if app.preview_truncated {
         ui.label(
-            RichText::new(
-                "Показаны первые 64 КиБ файла. Кнопка «Скопировать текст» копирует файл целиком.",
-            )
-            .small()
-            .color(appearance::secondary_text(ui)),
+            RichText::new(tr(lang, "details.preview_truncated"))
+                .small()
+                .color(appearance::secondary_text(ui)),
         );
         ui.add_space(4.);
     }

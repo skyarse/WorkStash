@@ -6,13 +6,14 @@ pub mod popups;
 pub mod server;
 pub mod sidebar;
 
+use crate::i18n::{tr, Lang};
 use eframe::egui;
 
-pub fn favorite_label(favorite: bool) -> &'static str {
+pub fn favorite_label(lang: Lang, favorite: bool) -> &'static str {
     if favorite {
-        "Убрать из избранного"
+        tr(lang, "fav.remove")
     } else {
-        "В избранное"
+        tr(lang, "fav.add")
     }
 }
 

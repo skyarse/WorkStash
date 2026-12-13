@@ -2,6 +2,7 @@ mod app;
 mod appearance;
 mod catalog;
 mod desktop;
+mod i18n;
 mod import;
 mod joplin;
 mod library;
