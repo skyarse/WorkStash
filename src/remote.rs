@@ -46,30 +46,42 @@ pub struct Snapshot {
     pub value: Value,
 }
 
+/// Normalize an n8n server URL (HTTPS, lowercase host, no credentials/query/fragment,
+/// no trailing `/` or `/api/v1`) so saved profiles match imported `source` URLs reliably.
+pub fn normalize_base_url(base: &str) -> Result<String> {
+    let mut url = Url::parse(base.trim()).context("Введите полный HTTPS-адрес сервера")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host_str().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Нужен HTTPS-адрес n8n без пароля и параметров"
+    );
+    let mut path = url.path().trim_end_matches('/').to_owned();
+    if let Some(stripped) = path.strip_suffix("/api/v1") {
+        path = stripped.trim_end_matches('/').to_owned();
+    }
+    url.set_path(&path);
+    Ok(url.to_string().trim_end_matches('/').to_owned())
+}
+
 impl Remote {
     pub fn new(base: &str, key: String) -> Result<Self> {
-        let mut root = Url::parse(base.trim()).context("Введите полный HTTPS-адрес сервера")?;
-        ensure!(
-            root.scheme() == "https"
-                && root.host_str().is_some()
-                && root.username().is_empty()
-                && root.password().is_none()
-                && root.query().is_none()
-                && root.fragment().is_none(),
-            "Нужен HTTPS-адрес n8n без пароля и параметров"
-        );
-        ensure!(!key.trim().is_empty(), "Введите API key");
+        let normalized = normalize_base_url(base)?;
+        let mut root = Url::parse(&normalized)?;
+        let trimmed_key = key.trim().to_owned();
+        ensure!(!trimmed_key.is_empty(), "Введите API key");
         let path = root.path().trim_end_matches('/');
-        if !path.ends_with("/api/v1") {
-            root.set_path(&format!("{path}/api/v1"))
-        }
+        root.set_path(&format!("{path}/api/v1"));
         Ok(Self {
             agent: ureq::AgentBuilder::new()
                 .redirects(0)
                 .timeout(Duration::from_secs(30))
                 .build(),
             root,
-            key: Zeroizing::new(key),
+            key: Zeroizing::new(trimmed_key),
         })
     }
 
@@ -150,8 +162,17 @@ impl Remote {
         self.pages(self.endpoint(&[kind.path()])?)?
             .into_iter()
             .map(|v| {
-                let id = v["id"].as_str().context("Нет ID")?.to_owned();
-                let name = v["name"].as_str().context("Нет названия")?.to_owned();
+                let id = v["id"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .or_else(|| v["id"].as_i64().map(|n| n.to_string()))
+                    .context("Нет ID")?;
+                let name = v["name"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&id)
+                    .to_owned();
                 let source_url = self.endpoint(&[kind.path(), &id])?.to_string();
                 Ok(Choice {
                     id,
@@ -167,7 +188,9 @@ impl Remote {
         let meta = self.get(&url)?;
         let title = meta["name"]
             .as_str()
-            .context("Нет названия ресурса")?
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(id)
             .to_owned();
         let value = if kind == Resource::Table {
             json!({
@@ -198,7 +221,11 @@ pub fn parse_source_url(source: &str) -> Option<(String, Resource, String)> {
     if segments.len() < 4 {
         return None;
     }
-    let id = (*segments.last()?).to_owned();
+    let raw_id = *segments.last()?;
+    let id = percent_decode(raw_id)?;
+    if id.is_empty() || id == "." || id == ".." {
+        return None;
+    }
     let kind_seg = segments[segments.len() - 2];
     let kind = match kind_seg {
         "workflows" => Resource::Workflow,
@@ -218,6 +245,27 @@ pub fn parse_source_url(source: &str) -> Option<(String, Resource, String)> {
     };
     base.set_path(&base_path);
     Some((base.to_string().trim_end_matches('/').to_owned(), kind, id))
+}
+
+fn percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 #[cfg(test)]
@@ -252,6 +300,20 @@ mod tests {
                 "42".into()
             ))
         );
+        assert_eq!(
+            parse_source_url("https://N8N.Example/sub/api/v1/workflows/a%2Fb"),
+            Some((
+                "https://n8n.example/sub".into(),
+                Resource::Workflow,
+                "a/b".into()
+            ))
+        );
+        assert_eq!(
+            normalize_base_url("  https://N8N.Example/sub/api/v1/ ")?,
+            "https://n8n.example/sub"
+        );
+        let trimmed = Remote::new("https://n8n.example", "  secret-key \n".into())?;
+        assert_eq!(trimmed.key.as_str(), "secret-key");
         Ok(())
     }
 

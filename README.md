@@ -4,7 +4,7 @@ Keep notes, prompts, AI skills, n8n workflows and project files together in a lo
 
 ## Try the development build
 
-In the **Actions** tab, open a successful **Fedora development build** run on `dev`. Download the **WorkStash-Fedora44-x86_64** artifact while signed in, extract the RPM and install it using the Fedora package installer. Open **WorkStash** from the application menu. There is no stable release yet.
+In the **Actions** tab, open a successful **Build AppImage** run on `dev`. Download the **WorkStash-x86_64-AppImage** artifact while signed in, extract `WorkStash-x86_64.AppImage`, mark it executable (`chmod +x WorkStash-x86_64.AppImage`) and run it directly (or integrate it via Gear Lever). There is no stable release yet.
 
 Choose a directory on your disk. WorkStash creates a private `WorkStash.library` folder there and remembers its location. Create a section or use **Входящие** to collect materials for later sorting. New imports from **Все материалы** go to the inbox. Drop a file or folder into the window. Select an entry to read it, switch between formatted Markdown and raw selectable text, or locate the saved copy. Under **+ Добавить**, choose **Текстовая запись** for a note and tick **Промпт** for reusable prompt text. Access cards have their own editor. Editing happens inline inside the details panel with debounced draft recovery and an explicit **Сбросить черновик** option. Tabs filter the selected section by material type. **Настройки → Тема оформления** follows the desktop by default and remembers an explicit light or dark choice.
 

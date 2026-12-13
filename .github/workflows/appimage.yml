@@ -1,0 +1,113 @@
+name: Build AppImage
+
+on:
+  push:
+    branches: [dev]
+  pull_request:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: appimage-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  appimage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build and smoke-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            desktop-file-utils \
+            squashfs-tools \
+            xvfb \
+            xauth \
+            x11-utils \
+            libgl1-mesa-dri \
+            libegl1 \
+            libgl1 \
+            libxkbcommon-x11-0 \
+            libx11-6 \
+            libxcursor1 \
+            libxi6 \
+            libxrandr2 \
+            xdg-utils
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+          rustup default 1.100.1
+
+      - name: Cache Cargo dependencies
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: cargo-${{ runner.os }}-24.04-${{ runner.arch }}-1.100.1-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-24.04-${{ runner.arch }}-1.100.1-
+
+      - name: Format, lint, test, and build
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
+          cargo build --release --locked
+          desktop-file-validate packaging/io.github.skyarse.WorkStash.desktop
+
+      - name: Package AppImage
+        env:
+          ARCH: x86_64
+          APPIMAGE_EXTRACT_AND_RUN: '1'
+        run: |
+          install -Dm755 target/release/workstash AppDir/usr/bin/workstash
+          install -Dm755 packaging/AppRun AppDir/AppRun
+          install -Dm644 packaging/io.github.skyarse.WorkStash.desktop AppDir/io.github.skyarse.WorkStash.desktop
+          install -Dm644 packaging/io.github.skyarse.WorkStash.desktop AppDir/usr/share/applications/io.github.skyarse.WorkStash.desktop
+          install -Dm644 packaging/io.github.skyarse.WorkStash.svg AppDir/io.github.skyarse.WorkStash.svg
+          install -Dm644 packaging/io.github.skyarse.WorkStash.svg AppDir/usr/share/icons/hicolor/scalable/apps/io.github.skyarse.WorkStash.svg
+          install -Dm644 LICENSE AppDir/usr/share/licenses/workstash/LICENSE
+          ln -s io.github.skyarse.WorkStash.svg AppDir/.DirIcon
+
+          curl --fail --location --retry 3 \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage \
+            --output "$RUNNER_TEMP/appimagetool"
+          printf '%s  %s\n' 'ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0' "$RUNNER_TEMP/appimagetool" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/appimagetool"
+
+          mkdir -p dist
+          "$RUNNER_TEMP/appimagetool" --no-appstream AppDir dist/WorkStash-x86_64.AppImage
+          chmod +x dist/WorkStash-x86_64.AppImage
+          (cd dist && sha256sum WorkStash-x86_64.AppImage > WorkStash-x86_64.AppImage.sha256)
+
+      - name: Smoke test AppImage window
+        run: |
+          xvfb-run -a --server-args="-screen 0 1280x800x24 -nolisten tcp" bash -euc '
+            APPIMAGE_EXTRACT_AND_RUN=1 ./dist/WorkStash-x86_64.AppImage >window.log 2>&1 &
+            app=$!
+            trap "kill $app 2>/dev/null || true" EXIT
+            for i in $(seq 1 30); do
+              if xwininfo -root -tree | grep -q "\"WorkStash\""; then exit 0; fi
+              kill -0 "$app" || { cat window.log; exit 1; }
+              sleep 1
+            done
+            cat window.log
+            exit 1
+          '
+
+      - name: Upload AppImage artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: WorkStash-x86_64-AppImage
+          path: dist/
+          if-no-files-found: error

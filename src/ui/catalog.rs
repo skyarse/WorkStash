@@ -37,7 +37,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             app.trigger(&rename_btn, Panel::RenameSection);
 
-            let del_btn = ui.small_button("Удалить раздел…");
+            let del_btn = ui
+                .add_enabled(
+                    app.import_job.is_none(),
+                    egui::Button::new("Удалить раздел…").small(),
+                )
+                .on_disabled_hover_text("Дождитесь завершения импорта");
             app.trigger(&del_btn, Panel::DeleteSection);
         });
     }
@@ -255,7 +260,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(id) = copy_body_id {
         if let Some(lib) = app.library.as_ref() {
-            match lib.entry_body(id) {
+            match lib.full_entry_text(id) {
                 Ok(Some(text)) => {
                     ui.ctx().copy_text(text);
                     app.status = "Текст скопирован".into();

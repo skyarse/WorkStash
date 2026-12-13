@@ -1,6 +1,9 @@
-use crate::{app::App, desktop, remote::Resource};
+use crate::{
+    app::{App, SecretTask},
+    desktop,
+    remote::Resource,
+};
 use eframe::egui::{self, RichText};
-use zeroize::Zeroizing;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let ctx = ui.ctx().clone();
@@ -35,16 +38,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         if let Some(profile) = pick_profile {
             if let Some(p) = app.server.as_mut() {
+                p.active_profile_id = Some(profile.id);
                 p.profile_name = profile.name;
                 p.base = profile.base_url;
                 p.choices.clear();
             }
             if let Some(token) = profile.credential_token {
-                app.secret_job = Some(desktop::read_secret_async(
-                    token,
-                    Some(profile.id),
-                    ctx.clone(),
-                ));
+                app.secret_jobs.push(SecretTask::LoadN8nProfile {
+                    profile_id: profile.id,
+                    rx: desktop::read_secret_async(token, ctx.clone()),
+                });
             }
         }
         if let Some(pid) = delete_profile {
@@ -52,8 +55,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 match lib.delete_n8n_profile(pid) {
                     Ok(token) => {
                         if let Some(tok) = token {
-                            app.secret_job =
-                                Some(desktop::delete_secrets_async(vec![tok], ctx.clone()));
+                            app.secret_jobs.push(SecretTask::Delete(
+                                desktop::delete_secrets_async(vec![tok], ctx.clone()),
+                            ));
+                        }
+                        if let Some(p) = app.server.as_mut() {
+                            if p.active_profile_id == Some(pid) {
+                                p.active_profile_id = None;
+                            }
                         }
                         app.n8n_profiles = lib.n8n_profiles().unwrap_or_default();
                     }
@@ -64,11 +73,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.separator();
     }
 
-    let imported = app.imported_sources.clone();
     let scope_section = app.scope.section().unwrap_or(1);
     let mut error_msg = None;
 
     if let Some(p) = app.server.as_mut() {
+        let imported = &app.imported_sources;
         ui.add_enabled_ui(p.job.is_none(), |ui| {
             ui.label("Адрес сервера");
             if ui
@@ -79,19 +88,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 )
                 .changed()
             {
+                p.active_profile_id = None;
                 p.choices.clear();
             }
             ui.label("API key");
-            let mut key_buf = p.key.as_str().to_owned();
             if ui
                 .add(
-                    egui::TextEdit::singleline(&mut key_buf)
+                    egui::TextEdit::singleline(&mut *p.key)
                         .password(true)
                         .desired_width(f32::INFINITY),
                 )
                 .changed()
             {
-                p.key = Zeroizing::new(key_buf);
+                p.active_profile_id = None;
                 p.choices.clear();
             }
             ui.checkbox(

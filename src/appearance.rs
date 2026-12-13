@@ -1,4 +1,4 @@
-use crate::app::config_file;
+use crate::app::{config_file, write_atomic};
 use anyhow::Result;
 use eframe::egui::{self, Color32, FontId, Stroke, ThemePreference};
 use std::{fs, path::Path, sync::mpsc};
@@ -189,14 +189,8 @@ fn load(path: &Path) -> ThemePreference {
 }
 
 fn save(path: &Path, preference: ThemePreference) -> Result<()> {
-    use std::io::Write;
-    let dir = path.parent().unwrap();
-    fs::create_dir_all(dir)?;
-    let mut file = tempfile::NamedTempFile::new_in(dir)?;
     let key = CHOICES.iter().find(|c| c.0 == preference).unwrap().2;
-    file.write_all(key.as_bytes())?;
-    file.persist(path)?;
-    Ok(())
+    write_atomic(path, key.as_bytes())
 }
 
 #[cfg(test)]

@@ -58,23 +58,16 @@ pub fn open_in_file_manager(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub enum SecretResult {
-    Stored,
-    Read {
-        value: Zeroizing<String>,
-        for_n8n_profile: Option<i64>,
-    },
-    Deleted,
-}
+const MAX_CLIPBOARD_CHECK_BYTES: u64 = 1024 * 1024;
 
 pub fn store_secret_async(
     token: String,
     secret: Zeroizing<String>,
     ctx: egui::Context,
-) -> mpsc::Receiver<Result<SecretResult>> {
+) -> mpsc::Receiver<Result<()>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let res = store_secret_blocking(&token, &secret).map(|()| SecretResult::Stored);
+        let res = store_secret_blocking(&token, &secret);
         let _ = tx.send(res);
         ctx.request_repaint();
     });
@@ -83,31 +76,22 @@ pub fn store_secret_async(
 
 pub fn read_secret_async(
     token: String,
-    for_n8n_profile: Option<i64>,
     ctx: egui::Context,
-) -> mpsc::Receiver<Result<SecretResult>> {
+) -> mpsc::Receiver<Result<Zeroizing<String>>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let res = read_secret_blocking(&token).map(|value| SecretResult::Read {
-            value,
-            for_n8n_profile,
-        });
+        let res = read_secret_blocking(&token);
         let _ = tx.send(res);
         ctx.request_repaint();
     });
     rx
 }
 
-pub fn delete_secrets_async(
-    tokens: Vec<String>,
-    ctx: egui::Context,
-) -> mpsc::Receiver<Result<SecretResult>> {
+pub fn delete_secrets_async(tokens: Vec<String>, ctx: egui::Context) -> mpsc::Receiver<Result<()>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        for token in &tokens {
-            let _ = delete_secret_blocking(token);
-        }
-        let _ = tx.send(Ok(SecretResult::Deleted));
+        let res = delete_secrets_blocking(&tokens);
+        let _ = tx.send(res);
         ctx.request_repaint();
     });
     rx
@@ -149,21 +133,37 @@ fn read_secret_blocking(token: &str) -> Result<Zeroizing<String>> {
             .secret()
             .await
             .map_err(|e| anyhow!("Не удалось расшифровать секрет: {e}"))?;
-        let mut text =
-            String::from_utf8(raw.as_bytes().to_vec()).context("Секрет повреждён (не UTF-8)")?;
-        if text.ends_with('\n') {
-            text.pop();
-        }
+        let raw_bytes = Zeroizing::new(raw.as_bytes().to_vec());
+        let text = std::str::from_utf8(&raw_bytes)
+            .context("Секрет повреждён (не UTF-8)")?
+            .to_owned();
         Ok(Zeroizing::new(text))
     })
 }
 
-fn delete_secret_blocking(token: &str) -> Result<()> {
+fn delete_secrets_blocking(tokens: &[String]) -> Result<()> {
+    if tokens.is_empty() {
+        return Ok(());
+    }
     pollster::block_on(async {
-        let keyring = oo7::Keyring::new().await?;
-        let attrs = secret_attrs(token);
-        keyring.delete(&attrs.as_slice()).await?;
-        Ok(())
+        let keyring = oo7::Keyring::new()
+            .await
+            .map_err(|e| anyhow!("Хранилище Secret Service недоступно: {e}"))?;
+        let mut first_error = None;
+        for token in tokens {
+            let attrs = secret_attrs(token);
+            if let Err(e) = keyring.delete(&attrs.as_slice()).await {
+                if first_error.is_none() {
+                    first_error = Some(anyhow!(
+                        "Не удалось удалить секрет из системного хранилища: {e}"
+                    ));
+                }
+            }
+        }
+        match first_error {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
     })
 }
 
@@ -195,26 +195,47 @@ pub fn copy_secret(secret: &str, ctx: &egui::Context) -> ([u8; 32], bool) {
 }
 
 /// Clear the clipboard only if it still holds the secret matching `expected_hash`.
-pub fn clear_secret_clipboard(expected_hash: [u8; 32], ctx: &egui::Context) {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        use std::io::Read;
-        use wl_clipboard_rs::{
-            copy::{clear, ClipboardType, Seat},
-            paste::{get_contents, ClipboardType as PasteClipboard, MimeType, Seat as PasteSeat},
-        };
-        if let Ok((mut pipe, _)) = get_contents(
-            PasteClipboard::Regular,
-            PasteSeat::Unspecified,
-            MimeType::Text,
-        ) {
-            let mut buf = Vec::new();
-            if pipe.read_to_end(&mut buf).is_ok() && sha256_bytes(&buf) == expected_hash {
-                let _ = clear(ClipboardType::Regular, Seat::All);
-            }
-            return;
+/// When the secret was copied via Wayland data-control, inspection runs off the UI thread
+/// with a strict size cap and leaves non-text clipboards (images, files) untouched.
+pub fn clear_secret_clipboard(expected_hash: [u8; 32], used_wayland: bool, ctx: &egui::Context) {
+    if used_wayland {
+        thread::spawn(move || {
+            clear_secret_clipboard_wayland(expected_hash);
+        });
+    } else {
+        ctx.copy_text(String::new());
+    }
+}
+
+/// Synchronously clear a Wayland secret clipboard on app exit (bounded by size cap).
+pub fn clear_secret_clipboard_on_exit(expected_hash: [u8; 32], used_wayland: bool) {
+    if used_wayland {
+        clear_secret_clipboard_wayland(expected_hash);
+    }
+}
+
+fn clear_secret_clipboard_wayland(expected_hash: [u8; 32]) {
+    use std::io::Read;
+    use wl_clipboard_rs::{
+        copy::{clear, ClipboardType, Seat},
+        paste::{get_contents, ClipboardType as PasteClipboard, MimeType, Seat as PasteSeat},
+    };
+    if let Ok((pipe, _)) = get_contents(
+        PasteClipboard::Regular,
+        PasteSeat::Unspecified,
+        MimeType::Text,
+    ) {
+        let mut buf = Zeroizing::new(Vec::new());
+        if pipe
+            .take(MAX_CLIPBOARD_CHECK_BYTES + 1)
+            .read_to_end(&mut buf)
+            .is_ok()
+            && (buf.len() as u64) <= MAX_CLIPBOARD_CHECK_BYTES
+            && sha256_bytes(&buf) == expected_hash
+        {
+            let _ = clear(ClipboardType::Regular, Seat::All);
         }
     }
-    ctx.copy_text(String::new());
 }
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {

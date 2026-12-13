@@ -1,5 +1,5 @@
 use crate::{
-    app::App,
+    app::{App, SecretTask},
     appearance,
     catalog::Scope,
     desktop::{self, Picker},
@@ -92,21 +92,35 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Panel::DeleteSection => {
             ui.strong("Удалить раздел?");
-            ui.label(
-                RichText::new("Выберите, что сделать с материалами в этом разделе:")
-                    .small()
-                    .weak(),
-            );
+            let busy = app.import_job.is_some();
+            if busy {
+                ui.label(
+                    RichText::new("Дождитесь завершения импорта перед удалением раздела.")
+                        .small()
+                        .weak(),
+                );
+            } else {
+                ui.label(
+                    RichText::new("Выберите, что сделать с материалами в этом разделе:")
+                        .small()
+                        .weak(),
+                );
+            }
             let mut action = None;
-            if ui.button("Переместить во «Входящие» и удалить").clicked()
+            if ui
+                .add_enabled(
+                    !busy,
+                    egui::Button::new("Переместить во «Входящие» и удалить"),
+                )
+                .clicked()
             {
                 action = Some(false);
             }
             if ui
-                .add(appearance::danger_button(
-                    ui,
-                    "Удалить вместе с материалами",
-                ))
+                .add_enabled(
+                    !busy,
+                    appearance::danger_button(ui, "Удалить вместе с материалами"),
+                )
                 .clicked()
             {
                 action = Some(true);
@@ -115,8 +129,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 app.panel = None;
             }
             if let Some(delete_entries) = action {
+                let deleted_id = app.scope.section();
                 let result = (|| -> Result<Vec<String>> {
-                    let id = app.scope.section().context("Раздел недоступен")?;
+                    let id = deleted_id.context("Раздел недоступен")?;
                     app.library
                         .as_mut()
                         .unwrap()
@@ -125,8 +140,18 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 match result {
                     Ok(tokens) => {
                         if !tokens.is_empty() {
-                            app.secret_job =
-                                Some(desktop::delete_secrets_async(tokens, ctx.clone()));
+                            app.secret_jobs.push(SecretTask::Delete(
+                                desktop::delete_secrets_async(tokens, ctx.clone()),
+                            ));
+                        }
+                        if let (Some(did), Some(d)) = (deleted_id, app.draft.as_mut()) {
+                            if d.section == did {
+                                if delete_entries && d.id.is_some() {
+                                    app.draft = None;
+                                } else {
+                                    d.section = 1;
+                                }
+                            }
                         }
                         app.panel = None;
                         app.switch_scope(Scope::All);
@@ -154,6 +179,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     .move_entries(&app.moving, id)
                     .and_then(|_| app.reload());
                 if r.is_ok() {
+                    if let Some(d) = app.draft.as_mut() {
+                        if d.id.is_some_and(|did| app.moving.contains(&did)) {
+                            d.section = id;
+                        }
+                    }
                     app.status = format!("Перемещено записей: {}", app.moving.len());
                     app.panel = None;
                     app.marked.clear();

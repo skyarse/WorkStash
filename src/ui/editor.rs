@@ -112,9 +112,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if let Some(d) = app.draft.take() {
             let slot = library::draft_slot(d.id, d.kind);
             if let Some(lib) = app.library.as_ref() {
-                let _ = lib.discard_draft(&slot);
+                match lib.discard_draft(&slot) {
+                    Ok(()) => app.status = "Черновик сброшен".into(),
+                    Err(err) => {
+                        app.status = format!("Не удалось сбросить черновик: {err:#}");
+                        app.draft = Some(d);
+                    }
+                }
+            } else {
+                app.status = "Черновик сброшен".into();
             }
-            app.status = "Черновик сброшен".into();
         }
         return;
     }
@@ -136,16 +143,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .save_text(d.id, d.section, d.kind, &d.title, &d.body);
         match result {
             Ok(id) => {
-                if d.id.is_none() && app.scope != Scope::All && app.scope != Scope::Favorites {
+                let visible_in_scope = match app.scope {
+                    Scope::All => true,
+                    Scope::Section(s) => s == d.section,
+                    Scope::Favorites => d
+                        .id
+                        .is_some_and(|eid| app.entries.iter().any(|e| e.id == eid && e.favorite)),
+                };
+                if !visible_in_scope {
                     app.scope = Scope::Section(d.section);
                 }
                 if app.kind_filter.is_some_and(|k| k != d.kind) {
                     app.kind_filter = None;
                 }
+                if !app.query.trim().is_empty() {
+                    app.query.clear();
+                }
                 app.selected = Some(id);
                 let r = app.reload();
+                if r.is_ok() {
+                    app.status = "Запись сохранена".into();
+                }
                 app.report(r);
-                app.status = "Запись сохранена".into();
             }
             Err(e) => {
                 app.status = format!("{e:#}");

@@ -1,12 +1,13 @@
 use crate::{
     appearance,
     catalog::{Catalog, Scope, Sort},
-    desktop::{self, Picker, SecretResult},
+    desktop::{self, Picker},
     import::{self, ImportJob},
+    joplin,
     library::{self, Library},
     model::{EntryDetail, EntryKind, EntrySummary, N8nProfile},
     panel::{OpenPanel, Panel},
-    remote::{Choice, Remote, Resource, Snapshot},
+    remote::{self, Choice, Remote, Resource, Snapshot},
     table::TableState,
     ui,
 };
@@ -16,6 +17,7 @@ use egui_commonmark::CommonMarkCache;
 use std::{
     collections::{BTreeSet, HashSet},
     fs,
+    io::Write,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -29,8 +31,40 @@ const SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
 pub fn config_file() -> Option<PathBuf> {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
         .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
         .map(|p| p.join("workstash/library"))
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("Не найдена папка настроек")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NavEntry {
+    pub id: i64,
+    pub scope: Scope,
+    pub kind_filter: Option<EntryKind>,
+}
+
+pub enum SecretTask {
+    SaveCredential(mpsc::Receiver<Result<()>>),
+    CopyCredential(mpsc::Receiver<Result<Zeroizing<String>>>),
+    SaveN8nProfile(mpsc::Receiver<Result<()>>),
+    LoadN8nProfile {
+        profile_id: i64,
+        rx: mpsc::Receiver<Result<Zeroizing<String>>>,
+    },
+    QuickRefresh {
+        refresh: QuickRefresh,
+        rx: mpsc::Receiver<Result<Zeroizing<String>>>,
+    },
+    Delete(mpsc::Receiver<Result<()>>),
 }
 
 pub struct Draft {
@@ -49,6 +83,7 @@ pub enum ServerReply {
 }
 
 pub struct ServerPanel {
+    pub active_profile_id: Option<i64>,
     pub profile_name: String,
     pub base: String,
     pub key: Zeroizing<String>,
@@ -63,6 +98,7 @@ pub struct ServerPanel {
 impl Default for ServerPanel {
     fn default() -> Self {
         Self {
+            active_profile_id: None,
             profile_name: String::new(),
             base: String::new(),
             key: Zeroizing::new(String::new()),
@@ -127,18 +163,19 @@ pub struct App {
     pub scope: Scope,
     pub selected: Option<i64>,
     pub selected_detail: Option<EntryDetail>,
+    pub rendered_markdown: String,
+    pub preview_truncated: bool,
     pub linked_workflows: Vec<(i64, i64, String)>,
-    pub nav_history: Vec<i64>,
+    pub nav_history: Vec<NavEntry>,
     pub raw_text_view: bool,
     pub markdown_cache: CommonMarkCache,
     pub query: String,
     pub section_name: String,
     pub draft: Option<Draft>,
     pub secret: Zeroizing<String>,
-    pub secret_job: Option<mpsc::Receiver<Result<SecretResult>>>,
-    pub secret_clipboard: Option<([u8; 32], Instant)>,
+    pub secret_jobs: Vec<SecretTask>,
+    pub secret_clipboard: Option<([u8; 32], bool, Instant)>,
     pub server: Option<ServerPanel>,
-    pub pending_refresh: Option<QuickRefresh>,
     pub picker_job: Option<PickerJob>,
     pub import_job: Option<ImportJob>,
     pub status: String,
@@ -167,6 +204,8 @@ impl Default for App {
             scope: Scope::All,
             selected: None,
             selected_detail: None,
+            rendered_markdown: String::new(),
+            preview_truncated: false,
             linked_workflows: Vec::new(),
             nav_history: Vec::new(),
             raw_text_view: false,
@@ -175,10 +214,9 @@ impl Default for App {
             section_name: String::new(),
             draft: None,
             secret: Zeroizing::new(String::new()),
-            secret_job: None,
+            secret_jobs: Vec::new(),
             secret_clipboard: None,
             server: None,
-            pending_refresh: None,
             picker_job: None,
             import_job: None,
             status: String::new(),
@@ -204,11 +242,15 @@ impl App {
     }
 
     pub fn load(&mut self, path: &Path) -> Result<()> {
+        self.flush_draft_now();
         let lib = Library::open(path)?;
         let entries = lib.entry_summaries()?;
         let sections = lib.sections()?;
         let n8n_profiles = lib.n8n_profiles()?;
         let imported_sources = lib.imported_sources()?;
+        if let Some(old_lib) = self.library.as_ref() {
+            joplin::cleanup_html_previews(&old_lib.root);
+        }
         self.library = Some(lib);
         self.entries = entries;
         self.sections = sections;
@@ -218,6 +260,8 @@ impl App {
         self.search_hits = None;
         self.selected = None;
         self.selected_detail = None;
+        self.rendered_markdown.clear();
+        self.preview_truncated = false;
         self.linked_workflows.clear();
         self.nav_history.clear();
         self.scope = Scope::All;
@@ -230,7 +274,7 @@ impl App {
         self.deleting.clear();
         self.draft = None;
         self.server = None;
-        self.pending_refresh = None;
+        self.secret_jobs.clear();
         self.secret = Zeroizing::new(String::new());
         self.query.clear();
         self.status.clear();
@@ -262,11 +306,7 @@ impl App {
         };
         self.load(&path)?;
         if let Some(file) = config_file() {
-            fs::create_dir_all(file.parent().unwrap())?;
-            let mut tmp = tempfile::NamedTempFile::new_in(file.parent().unwrap())?;
-            use std::io::Write;
-            tmp.write_all(path.to_str().context("Путь не в UTF-8")?.as_bytes())?;
-            tmp.persist(file)?;
+            write_atomic(&file, path.to_str().context("Путь не в UTF-8")?.as_bytes())?;
         }
         Ok(())
     }
@@ -313,6 +353,8 @@ impl App {
         self.scope = scope;
         self.selected = None;
         self.selected_detail = None;
+        self.rendered_markdown.clear();
+        self.preview_truncated = false;
         self.linked_workflows.clear();
         self.nav_history.clear();
         self.draft = None;
@@ -327,7 +369,11 @@ impl App {
         if push_history {
             if let Some(prev) = self.selected {
                 if prev != id {
-                    self.nav_history.push(prev);
+                    self.nav_history.push(NavEntry {
+                        id: prev,
+                        scope: self.scope,
+                        kind_filter: self.kind_filter,
+                    });
                 }
             }
         } else {
@@ -339,11 +385,54 @@ impl App {
         self.load_selected_detail(id);
     }
 
+    pub fn navigate_to(&mut self, id: i64, scope: Scope, kind_filter: Option<EntryKind>) {
+        self.flush_draft_now();
+        if let Some(prev) = self.selected {
+            if prev != id {
+                self.nav_history.push(NavEntry {
+                    id: prev,
+                    scope: self.scope,
+                    kind_filter: self.kind_filter,
+                });
+            }
+        }
+        self.scope = scope;
+        self.kind_filter = kind_filter;
+        self.query.clear();
+        self.selecting = false;
+        self.marked.clear();
+        self.draft = None;
+        self.selected = Some(id);
+        self.secret = Zeroizing::new(String::new());
+        self.load_selected_detail(id);
+    }
+
+    pub fn navigate_back(&mut self) {
+        self.flush_draft_now();
+        while let Some(prev) = self.nav_history.pop() {
+            if self.entries.iter().any(|e| e.id == prev.id) {
+                self.scope = prev.scope;
+                self.kind_filter = prev.kind_filter;
+                self.query.clear();
+                self.selecting = false;
+                self.marked.clear();
+                self.draft = None;
+                self.selected = Some(prev.id);
+                self.secret = Zeroizing::new(String::new());
+                self.load_selected_detail(prev.id);
+                return;
+            }
+        }
+        self.clear_selection();
+    }
+
     pub fn clear_selection(&mut self) {
         self.flush_draft_now();
         self.draft = None;
         self.selected = None;
         self.selected_detail = None;
+        self.rendered_markdown.clear();
+        self.preview_truncated = false;
         self.linked_workflows.clear();
         self.nav_history.clear();
         self.secret = Zeroizing::new(String::new());
@@ -361,11 +450,19 @@ impl App {
                 } else {
                     Vec::new()
                 };
+                self.rendered_markdown = if detail.summary.kind == EntryKind::Joplin {
+                    joplin::rewrite_links_for_markdown(&detail.body)
+                } else {
+                    String::new()
+                };
+                self.preview_truncated = lib.is_preview_truncated(&detail.summary);
                 self.selected_detail = Some(detail);
             }
             Ok(None) => {
                 self.selected = None;
                 self.selected_detail = None;
+                self.rendered_markdown.clear();
+                self.preview_truncated = false;
                 self.linked_workflows.clear();
             }
             Err(err) => {
@@ -434,13 +531,16 @@ impl App {
         let Some(d) = self.draft.as_mut() else {
             return;
         };
-        if d.dirty_since.take().is_none() {
+        if d.dirty_since.is_none() {
             return;
         }
         let slot = library::draft_slot(d.id, d.kind);
         if let Some(lib) = self.library.as_ref() {
-            if let Err(err) = lib.keep_draft(&slot, d.section, d.kind, &d.title, &d.body) {
-                self.status = format!("Не удалось сохранить черновик: {err:#}");
+            match lib.keep_draft(&slot, d.section, d.kind, &d.title, &d.body) {
+                Ok(()) => d.dirty_since = None,
+                Err(err) => {
+                    self.status = format!("Не удалось сохранить черновик: {err:#}");
+                }
             }
         }
     }
@@ -516,10 +616,27 @@ impl App {
             {
                 self.selected = None;
                 self.selected_detail = None;
+                self.rendered_markdown.clear();
+                self.preview_truncated = false;
                 self.linked_workflows.clear();
                 self.secret = Zeroizing::new(String::new());
             }
         }
+    }
+
+    pub fn has_credential_secret_job(&self) -> bool {
+        self.secret_jobs.iter().any(|t| {
+            matches!(
+                t,
+                SecretTask::SaveCredential(_) | SecretTask::CopyCredential(_)
+            )
+        })
+    }
+
+    pub fn has_pending_quick_refresh(&self) -> bool {
+        self.secret_jobs
+            .iter()
+            .any(|t| matches!(t, SecretTask::QuickRefresh { .. }))
     }
 
     pub fn delete_selected_entries(&mut self, ids: Vec<i64>, ctx: &egui::Context) {
@@ -535,12 +652,24 @@ impl App {
         match result {
             Ok(tokens) => {
                 if !tokens.is_empty() {
-                    self.secret_job = Some(desktop::delete_secrets_async(tokens, ctx.clone()));
+                    self.secret_jobs
+                        .push(SecretTask::Delete(desktop::delete_secrets_async(
+                            tokens,
+                            ctx.clone(),
+                        )));
                 }
                 if self.selected.is_some_and(|id| ids.contains(&id)) {
                     self.selected = None;
                     self.selected_detail = None;
+                    self.rendered_markdown.clear();
+                    self.preview_truncated = false;
                     self.linked_workflows.clear();
+                }
+                if self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| d.id.is_some_and(|did| ids.contains(&did)))
+                {
                     self.draft = None;
                 }
                 self.marked.retain(|id| !ids.contains(id));
@@ -555,39 +684,49 @@ impl App {
         }
     }
 
-    pub fn start_quick_n8n_refresh(&mut self, source: &str, section: i64, ctx: &egui::Context) {
-        let Some((base, kind, remote_id)) = crate::remote::parse_source_url(source) else {
+    pub fn start_quick_n8n_refresh(
+        &mut self,
+        source: &str,
+        section: i64,
+        ctx: &egui::Context,
+    ) -> bool {
+        let Some((base, kind, remote_id)) = remote::parse_source_url(source) else {
             self.status = "Не удалось распознать адрес сервера n8n".into();
-            return;
+            return false;
         };
         let profile = self
             .n8n_profiles
             .iter()
-            .find(|p| p.base_url.eq_ignore_ascii_case(&base))
+            .find(|p| {
+                remote::normalize_base_url(&p.base_url)
+                    .ok()
+                    .is_some_and(|norm| norm == base)
+            })
             .cloned();
         if let Some(profile) = profile {
             if let Some(token) = profile.credential_token {
-                self.pending_refresh = Some(QuickRefresh {
+                let refresh = QuickRefresh {
                     base,
                     kind,
                     remote_id,
                     section,
+                };
+                self.secret_jobs.push(SecretTask::QuickRefresh {
+                    refresh,
+                    rx: desktop::read_secret_async(token, ctx.clone()),
                 });
-                self.secret_job = Some(desktop::read_secret_async(
-                    token,
-                    Some(profile.id),
-                    ctx.clone(),
-                ));
                 self.status = "Загрузка ключа из системного хранилища…".into();
-                return;
+                return true;
             }
         }
         // No saved profile with key: open n8n panel pre-filled with server URL.
         let panel = self.server.get_or_insert_with(Default::default);
+        panel.active_profile_id = None;
         panel.base = base;
         panel.kind = kind;
         panel.destination = section;
         self.status = "Введите API key для обновления снапшота".into();
+        false
     }
 
     fn poll_picker(&mut self, ctx: &egui::Context) {
@@ -612,33 +751,86 @@ impl App {
     }
 
     fn poll_secret(&mut self, ctx: &egui::Context) {
-        let Some(rx) = &self.secret_job else {
+        if self.secret_jobs.is_empty() {
             return;
-        };
-        let outcome = match rx.try_recv() {
-            Ok(res) => {
-                self.secret_job = None;
-                res
-            }
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.secret_job = None;
-                Err(anyhow::anyhow!("Операция с системным хранилищем прервана"))
-            }
-        };
-        match outcome {
-            Ok(SecretResult::Stored) => {
-                self.secret = Zeroizing::new(String::new());
-                self.status = "Секрет сохранён в системном хранилище".into();
-            }
-            Ok(SecretResult::Deleted) => {}
-            Ok(SecretResult::Read {
-                value,
-                for_n8n_profile,
-            }) => {
-                if for_n8n_profile.is_some() {
-                    if let Some(refresh) = self.pending_refresh.take() {
+        }
+        let mut remaining = Vec::with_capacity(self.secret_jobs.len());
+        let jobs = std::mem::take(&mut self.secret_jobs);
+        for task in jobs {
+            match task {
+                SecretTask::SaveCredential(rx) => match rx.try_recv() {
+                    Ok(Ok(())) => {
+                        self.secret = Zeroizing::new(String::new());
+                        self.status = "Секрет сохранён в системном хранилище".into();
+                    }
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::SaveCredential(rx));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Операция с системным хранилищем прервана".into();
+                    }
+                },
+                SecretTask::CopyCredential(rx) => match rx.try_recv() {
+                    Ok(Ok(value)) => {
+                        let (hash, used_wayland) = desktop::copy_secret(&value, ctx);
+                        self.secret_clipboard =
+                            Some((hash, used_wayland, Instant::now() + SECRET_CLIPBOARD_TTL));
+                        ctx.request_repaint_after(SECRET_CLIPBOARD_TTL);
+                        self.status = if used_wayland {
+                            "Секрет скопирован (скрыт от истории Klipper, очистка через 30 с)"
+                                .into()
+                        } else {
+                            "Секрет скопирован (автоочистка буфера через 30 с)".into()
+                        };
+                    }
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::CopyCredential(rx));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Операция с системным хранилищем прервана".into();
+                    }
+                },
+                SecretTask::SaveN8nProfile(rx) => match rx.try_recv() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::SaveN8nProfile(rx));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Не удалось сохранить ключ сервера n8n".into();
+                    }
+                },
+                SecretTask::LoadN8nProfile { profile_id, rx } => match rx.try_recv() {
+                    Ok(Ok(value)) => {
+                        if let Some(panel) = &mut self.server {
+                            if panel.active_profile_id == Some(profile_id) {
+                                panel.key = value;
+                                self.status = "API key загружен из системного хранилища".into();
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if self
+                            .server
+                            .as_ref()
+                            .is_some_and(|p| p.active_profile_id == Some(profile_id))
+                        {
+                            self.status = format!("{err:#}");
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::LoadN8nProfile { profile_id, rx });
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Операция с системным хранилищем прервана".into();
+                    }
+                },
+                SecretTask::QuickRefresh { refresh, rx } => match rx.try_recv() {
+                    Ok(Ok(value)) => {
                         let panel = self.server.get_or_insert_with(Default::default);
+                        panel.active_profile_id = None;
                         panel.base = refresh.base;
                         panel.key = value;
                         panel.kind = refresh.kind;
@@ -648,35 +840,37 @@ impl App {
                         } else {
                             self.status = "Обновление снапшота из n8n…".into();
                         }
-                    } else if let Some(panel) = &mut self.server {
-                        panel.key = value;
-                        self.status = "API key загружен из системного хранилища".into();
                     }
-                } else {
-                    let (hash, klipper_safe) = desktop::copy_secret(&value, ctx);
-                    self.secret_clipboard = Some((hash, Instant::now() + SECRET_CLIPBOARD_TTL));
-                    ctx.request_repaint_after(SECRET_CLIPBOARD_TTL);
-                    self.status = if klipper_safe {
-                        "Секрет скопирован (скрыт от истории Klipper, очистка через 30 с)".into()
-                    } else {
-                        "Секрет скопирован (автоочистка буфера через 30 с)".into()
-                    };
-                }
-            }
-            Err(err) => {
-                self.pending_refresh = None;
-                self.status = format!("{err:#}");
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::QuickRefresh { refresh, rx });
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Операция с системным хранилищем прервана".into();
+                    }
+                },
+                SecretTask::Delete(rx) => match rx.try_recv() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::Delete(rx));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Не удалось удалить секрет из системного хранилища".into();
+                    }
+                },
             }
         }
+        self.secret_jobs = remaining;
     }
 
     fn poll_secret_clipboard(&mut self, ctx: &egui::Context) {
-        let Some((hash, deadline)) = self.secret_clipboard else {
+        let Some((hash, used_wayland, deadline)) = self.secret_clipboard else {
             return;
         };
         let now = Instant::now();
         if now >= deadline {
-            desktop::clear_secret_clipboard(hash, ctx);
+            desktop::clear_secret_clipboard(hash, used_wayland, ctx);
             self.secret_clipboard = None;
         } else {
             ctx.request_repaint_after(deadline - now);
@@ -729,17 +923,21 @@ impl App {
                 self.status = format!("Найдено: {}", rows.len());
                 p.choices = rows;
                 if p.save_profile {
-                    let base = p.base.trim().trim_end_matches('/').to_owned();
+                    let base = p.base.clone();
                     let name = p.profile_name.clone();
-                    let key = Zeroizing::new(p.key.as_str().to_owned());
-                    let token = format!("n8n-profile-{}", simple_hash(&base));
+                    let key = Zeroizing::new(p.key.trim().to_owned());
                     if let Some(lib) = self.library.as_ref() {
-                        if lib.save_n8n_profile(&name, &base, Some(&token)).is_ok() {
-                            self.n8n_profiles = lib.n8n_profiles().unwrap_or_default();
-                            if !key.is_empty() {
-                                self.secret_job =
-                                    Some(desktop::store_secret_async(token, key, ctx.clone()));
+                        match lib.save_n8n_profile(&name, &base) {
+                            Ok((profile_id, token)) => {
+                                p.active_profile_id = Some(profile_id);
+                                self.n8n_profiles = lib.n8n_profiles().unwrap_or_default();
+                                if !key.is_empty() {
+                                    self.secret_jobs.push(SecretTask::SaveN8nProfile(
+                                        desktop::store_secret_async(token, key, ctx.clone()),
+                                    ));
+                                }
                             }
+                            Err(err) => self.status = format!("{err:#}"),
                         }
                     }
                 }
@@ -762,7 +960,7 @@ impl App {
         }
         if !self.panel.is_some_and(|p| p.kind == Panel::Server)
             && self.server.as_ref().is_some_and(|s| s.job.is_none())
-            && self.pending_refresh.is_none()
+            && !self.has_pending_quick_refresh()
         {
             self.server = None;
         }
@@ -792,7 +990,7 @@ impl App {
             }
         }
 
-        if self.import_job.is_some() || self.secret_job.is_some() || !self.status.is_empty() {
+        if self.import_job.is_some() || !self.secret_jobs.is_empty() || !self.status.is_empty() {
             egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
                 if let Some(job) = &self.import_job {
                     ui.horizontal(|ui| {
@@ -804,7 +1002,7 @@ impl App {
                         );
                     });
                 }
-                if self.secret_job.is_some() {
+                if !self.secret_jobs.is_empty() {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.label("Обращение к системному хранилищу секретов…");
@@ -923,18 +1121,13 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_draft_now();
+        if let Some((hash, used_wayland, _)) = self.secret_clipboard.take() {
+            desktop::clear_secret_clipboard_on_exit(hash, used_wayland);
+        }
+        if let Some(lib) = self.library.as_ref() {
+            joplin::cleanup_html_previews(&lib.root);
+        }
     }
-}
-
-fn simple_hash(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(text.as_bytes());
-    let mut out = String::with_capacity(16);
-    for b in &digest[..8] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 #[cfg(test)]
@@ -1105,6 +1298,40 @@ mod ui_tests {
         assert!(app.catalog_view.rows.is_empty());
         assert!(app.selected.is_none());
         assert!(!app.entries[0].favorite);
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_restores_scope_clears_secret_and_skips_deleted_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let sec_a = lib.add_section("A")?;
+        let sec_b = lib.add_section("B")?;
+        let e1 = lib.save_text(None, sec_a, EntryKind::Note, "Первая", "текст")?;
+        let e2 = lib.save_text(None, sec_b, EntryKind::Credential, "Доступ", "описание")?;
+        let e3 = lib.save_text(None, sec_b, EntryKind::Note, "Третья", "текст")?;
+        drop(lib);
+
+        let mut app = App::default();
+        app.load(dir.path())?;
+        app.scope = Scope::Section(sec_a);
+        app.kind_filter = Some(EntryKind::Note);
+        app.query = "фильтр".into();
+        app.select_entry(e1, false);
+        app.navigate_to(e2, Scope::Section(sec_b), Some(EntryKind::Credential));
+        assert!(app.query.is_empty());
+        assert_eq!(app.selected, Some(e2));
+        app.secret = Zeroizing::new("partial-pass".into());
+
+        app.navigate_to(e3, Scope::All, None);
+        assert!(app.secret.is_empty());
+        // Delete e2 so navigating back skips it and lands on e1 with original scope & kind_filter.
+        app.library.as_mut().unwrap().delete_entries(&[e2])?;
+        app.reload()?;
+        app.navigate_back();
+        assert_eq!(app.selected, Some(e1));
+        assert_eq!(app.scope, Scope::Section(sec_a));
+        assert_eq!(app.kind_filter, Some(EntryKind::Note));
         Ok(())
     }
 }

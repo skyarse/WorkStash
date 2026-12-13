@@ -1,5 +1,5 @@
 use crate::{
-    app::{App, Draft},
+    app::{App, Draft, SecretTask},
     appearance,
     catalog::Scope,
     desktop, joplin,
@@ -21,65 +21,98 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         return;
     }
 
-    let Some(detail) = app.selected_detail.clone() else {
+    if app.selected_detail.is_none() {
         ui.vertical_centered(|ui| {
             ui.add_space(108.);
             ui.label(RichText::new("Выберите материал").size(18.).strong());
         });
         return;
-    };
+    }
 
-    let entry = &detail.summary;
-    let id = entry.id;
-    let index = app.entry_index(id);
-    let section_name = app
-        .sections
-        .iter()
-        .find(|(sid, _)| *sid == entry.section)
-        .map(|(_, name)| name.as_str())
-        .unwrap_or("Раздел")
-        .to_owned();
-
-    ui.horizontal(|ui| {
-        if !app.nav_history.is_empty() && ui.small_button("← Назад").clicked() {
-            if let Some(prev) = app.nav_history.pop() {
-                app.selected = Some(prev);
-                app.load_selected_detail(prev);
+    let mut back_clicked = false;
+    {
+        let detail = app.selected_detail.as_ref().unwrap();
+        let entry = &detail.summary;
+        let section_name = app
+            .sections
+            .iter()
+            .find(|(sid, _)| *sid == entry.section)
+            .map(|(_, name)| name.as_str())
+            .unwrap_or("Раздел");
+        ui.horizontal(|ui| {
+            if !app.nav_history.is_empty() && ui.small_button("← Назад").clicked() {
+                back_clicked = true;
             }
-        }
-        ui.label(RichText::new(format!("{}  /  {section_name}", entry.kind.display_name())).weak());
-    });
-    ui.heading(&entry.title);
-    ui.add_space(4.);
+            ui.label(
+                RichText::new(format!("{}  /  {section_name}", entry.kind.display_name())).weak(),
+            );
+        });
+        ui.heading(&entry.title);
+        ui.add_space(4.);
+    }
+    if back_clicked {
+        app.navigate_back();
+        return;
+    }
 
+    if show_toolbar(app, ui, ctx) {
+        return;
+    }
+    if show_credential_panel(app, ui, ctx) {
+        return;
+    }
+    if show_workflow_credentials(app, ui) {
+        return;
+    }
+    show_joplin_meta(app, ui);
+
+    ui.separator();
+    show_body(app, ui, ctx);
+}
+
+/// Returns `true` when the editor was opened and the caller should stop rendering details.
+fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
     let mut open_editor = false;
     let mut open_item = false;
     let mut show_in_folder = false;
     let mut open_html = false;
     let mut refresh_n8n = false;
+    let mut copy_text = false;
     let mut toggle_fav = false;
     let mut mover = None;
     let mut deleter = None;
 
-    let is_n8n_remote = entry
-        .source
-        .as_deref()
-        .is_some_and(|s| remote::parse_source_url(s).is_some());
+    let (id, section, kind, has_asset, is_html, favorite, is_n8n_remote) = {
+        let detail = app.selected_detail.as_ref().unwrap();
+        let entry = &detail.summary;
+        (
+            entry.id,
+            entry.section,
+            entry.kind,
+            entry.asset.is_some(),
+            detail.joplin.as_ref().is_some_and(|j| j.is_html),
+            entry.favorite,
+            entry
+                .source
+                .as_deref()
+                .is_some_and(|s| remote::parse_source_url(s).is_some()),
+        )
+    };
 
     ui.horizontal_wrapped(|ui| {
-        if detail.joplin.as_ref().is_some_and(|j| j.is_html) {
+        if is_html {
             open_html = ui
                 .add(appearance::primary_button(ui, "Открыть HTML в браузере"))
                 .clicked();
-        } else if entry.asset.is_some() {
-            let label = if matches!(entry.kind, EntryKind::Folder | EntryKind::Skill) {
+        } else if has_asset {
+            let label = if matches!(kind, EntryKind::Folder | EntryKind::Skill) {
                 "Открыть папку"
             } else {
                 "Открыть файл"
             };
             open_item = ui.add(appearance::primary_button(ui, label)).clicked();
         }
-        if entry.kind.is_editable() && ui.button("Редактировать").clicked() {
+        if kind.is_editable() && ui.button("Редактировать").clicked() {
             open_editor = true;
         }
         if is_n8n_remote
@@ -90,11 +123,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         {
             refresh_n8n = true;
         }
-        if entry.kind.is_text() && ui.button("Скопировать текст").clicked() {
-            ctx.copy_text(detail.body.clone());
-            app.status = "Текст скопирован".into();
+        if kind.is_text() && ui.button("Скопировать текст").clicked() {
+            copy_text = true;
         }
-        if entry.kind.supports_markdown() {
+        if kind.supports_markdown() {
             let label = if app.raw_text_view {
                 "Оформление"
             } else {
@@ -104,31 +136,50 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 app.raw_text_view = !app.raw_text_view;
             }
         }
-        toggle_fav = ui.button(favorite_label(entry.favorite)).clicked();
+        toggle_fav = ui.button(favorite_label(favorite)).clicked();
         mover = Some(ui.button("Переместить…"));
-        if entry.asset.is_some() {
+        if has_asset {
             show_in_folder = ui.button("В файловом менеджере").clicked();
         }
         deleter = Some(ui.add(appearance::danger_button(ui, "Удалить…")));
     });
 
     if open_editor {
-        app.open_draft(Draft {
+        let detail = app.selected_detail.as_ref().unwrap();
+        let draft = Draft {
             id: Some(id),
-            section: entry.section,
-            kind: entry.kind,
-            title: entry.title.clone(),
+            section,
+            kind,
+            title: detail.summary.title.clone(),
             body: detail.body.clone(),
             restored: false,
             dirty_since: None,
-        });
-        return;
+        };
+        app.open_draft(draft);
+        return true;
+    }
+
+    if copy_text {
+        if let Some(lib) = app.library.as_ref() {
+            match lib.full_entry_text(id) {
+                Ok(Some(text)) => {
+                    ctx.copy_text(text);
+                    app.status = "Текст скопирован".into();
+                }
+                Ok(None) => {}
+                Err(err) => app.status = format!("{err:#}"),
+            }
+        }
     }
 
     if refresh_n8n {
-        if let Some(source) = entry.source.as_deref() {
-            app.start_quick_n8n_refresh(source, entry.section, ctx);
-            if app.pending_refresh.is_none() {
+        let source = app
+            .selected_detail
+            .as_ref()
+            .and_then(|d| d.summary.source.clone());
+        if let Some(source) = source {
+            let started = app.start_quick_n8n_refresh(&source, section, ctx);
+            if !started {
                 if let Some(anchor) = &mover {
                     app.panel = Some(OpenPanel::at(Panel::Server, anchor));
                 }
@@ -139,7 +190,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if open_item || show_in_folder {
         let result = (|| -> Result<()> {
             let root = &app.library.as_ref().unwrap().root;
-            let path = asset_path(root, entry.asset.as_deref().context("Файл недоступен")?)?;
+            let asset = app
+                .selected_detail
+                .as_ref()
+                .and_then(|d| d.summary.asset.as_deref())
+                .context("Файл недоступен")?;
+            let path = asset_path(root, asset)?;
             if show_in_folder {
                 desktop::open_in_file_manager(&path)?;
             } else {
@@ -151,15 +207,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
 
     if open_html {
-        if let Some(jmeta) = &detail.joplin {
+        let result = {
+            let detail = app.selected_detail.as_ref().unwrap();
             let root = &app.library.as_ref().unwrap().root;
-            match joplin::write_offline_html_preview(
-                root,
-                id,
-                &entry.title,
-                &detail.body,
-                &jmeta.attachments,
-            ) {
+            detail.joplin.as_ref().map(|jmeta| {
+                joplin::write_offline_html_preview(
+                    root,
+                    id,
+                    &detail.summary.title,
+                    &detail.body,
+                    &jmeta.attachments,
+                )
+            })
+        };
+        if let Some(res) = result {
+            match res {
                 Ok(path) => desktop::open_path(path),
                 Err(err) => app.status = format!("{err:#}"),
             }
@@ -167,7 +229,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     }
 
     if toggle_fav {
-        if let Some(idx) = index {
+        if let Some(idx) = app.entry_index(id) {
             app.toggle_favorite(idx);
         }
     }
@@ -185,73 +247,87 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         app.trigger(&button, Panel::DeleteEntries);
     }
 
-    // Credential section: async Secret Service + Klipper-safe clipboard + indexed workflow links.
-    if entry.kind == EntryKind::Credential {
-        ui.separator();
-        ui.label("Секрет в системном хранилище");
-        ui.add(
-            egui::TextEdit::singleline(&mut *app.secret)
-                .password(true)
-                .hint_text("Новое значение"),
-        );
-        ui.horizontal_wrapped(|ui| {
-            let busy = app.secret_job.is_some();
-            if ui
-                .add_enabled(
-                    !busy && !app.secret.is_empty(),
-                    egui::Button::new("Сохранить секрет"),
-                )
-                .clicked()
-            {
-                let value = Zeroizing::new(app.secret.as_str().to_owned());
-                app.secret_job = Some(desktop::store_secret_async(
-                    entry.token.clone(),
+    false
+}
+
+/// Returns `true` when navigation occurred and the caller should stop rendering the previous entry.
+fn show_credential_panel(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
+    let token = {
+        let detail = app.selected_detail.as_ref().unwrap();
+        if detail.summary.kind != EntryKind::Credential {
+            return false;
+        }
+        detail.summary.token.clone()
+    };
+
+    ui.separator();
+    ui.label("Секрет в системном хранилище");
+    ui.add(
+        egui::TextEdit::singleline(&mut *app.secret)
+            .password(true)
+            .hint_text("Новое значение"),
+    );
+    let busy = app.has_credential_secret_job();
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .add_enabled(
+                !busy && !app.secret.is_empty(),
+                egui::Button::new("Сохранить секрет"),
+            )
+            .clicked()
+        {
+            let value = Zeroizing::new(app.secret.as_str().to_owned());
+            app.secret_jobs
+                .push(SecretTask::SaveCredential(desktop::store_secret_async(
+                    token.clone(),
                     value,
                     ctx.clone(),
-                ));
-            }
-            if ui
-                .add_enabled(!busy, egui::Button::new("Скопировать сохранённый секрет"))
-                .clicked()
-            {
-                app.secret_job = Some(desktop::read_secret_async(
-                    entry.token.clone(),
-                    None,
-                    ctx.clone(),
-                ));
-            }
-        });
-
-        ui.separator();
-        ui.label("Workflow с этим именем credential");
-        if app.linked_workflows.is_empty() {
-            ui.label(RichText::new("Совпадений не найдено").small().weak());
-        } else {
-            let mut jump = None;
-            for (wf_id, wf_section, wf_title) in &app.linked_workflows {
-                if ui.link(wf_title).clicked() {
-                    jump = Some((*wf_id, *wf_section));
-                }
-            }
-            if let Some((wf_id, wf_section)) = jump {
-                app.scope = Scope::Section(wf_section);
-                app.kind_filter = Some(EntryKind::Workflow);
-                app.query.clear();
-                app.selecting = false;
-                app.marked.clear();
-                app.select_entry(wf_id, true);
-                return;
-            }
+                )));
         }
+        if ui
+            .add_enabled(!busy, egui::Button::new("Скопировать сохранённый секрет"))
+            .clicked()
+        {
+            app.secret_jobs
+                .push(SecretTask::CopyCredential(desktop::read_secret_async(
+                    token.clone(),
+                    ctx.clone(),
+                )));
+        }
+    });
+
+    ui.separator();
+    ui.label("Workflow с этим именем credential");
+    if app.linked_workflows.is_empty() {
+        ui.label(RichText::new("Совпадений не найдено").small().weak());
+        return false;
     }
 
-    // Structured Workflow credentials with links to matching Credential cards.
-    if entry.kind == EntryKind::Workflow && !detail.workflow_creds.is_empty() {
+    let mut jump = None;
+    for (wf_id, wf_section, wf_title) in &app.linked_workflows {
+        if ui.link(wf_title).clicked() {
+            jump = Some((*wf_id, *wf_section));
+        }
+    }
+    if let Some((wf_id, wf_section)) = jump {
+        app.navigate_to(wf_id, Scope::Section(wf_section), Some(EntryKind::Workflow));
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when navigation occurred and the caller should stop rendering the previous entry.
+fn show_workflow_credentials(app: &mut App, ui: &mut egui::Ui) -> bool {
+    let mut jump = None;
+    {
+        let detail = app.selected_detail.as_ref().unwrap();
+        if detail.summary.kind != EntryKind::Workflow || detail.workflow_creds.is_empty() {
+            return false;
+        }
         ui.separator();
         egui::CollapsingHeader::new(format!("Credentials ({})", detail.workflow_creds.len()))
             .default_open(true)
             .show(ui, |ui| {
-                let mut jump = None;
                 for c in &detail.workflow_creds {
                     let matching = app
                         .entries
@@ -272,17 +348,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                         );
                     });
                 }
-                if let Some((cid, csec)) = jump {
-                    app.scope = Scope::Section(csec);
-                    app.kind_filter = Some(EntryKind::Credential);
-                    app.query.clear();
-                    app.select_entry(cid, true);
-                }
             });
     }
+    if let Some((cid, csec)) = jump {
+        app.navigate_to(cid, Scope::Section(csec), Some(EntryKind::Credential));
+        return true;
+    }
+    false
+}
 
-    // Joplin metadata, tags, todo badge, and attachments.
-    if let Some(jmeta) = &detail.joplin {
+fn show_joplin_meta(app: &mut App, ui: &mut egui::Ui) {
+    let mut open_att: Option<(String, bool)> = None;
+    {
+        let Some(jmeta) = app.selected_detail.as_ref().and_then(|d| d.joplin.as_ref()) else {
+            return;
+        };
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             if jmeta.is_todo {
@@ -318,17 +398,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                             ui.label(&att.filename);
                             if let Some(rel) = &att.asset {
                                 if ui.small_button("Открыть").clicked() {
-                                    let root = &app.library.as_ref().unwrap().root;
-                                    match asset_path(root, rel) {
-                                        Ok(p) => desktop::open_path(p),
-                                        Err(e) => app.status = format!("{e:#}"),
-                                    }
+                                    open_att = Some((rel.clone(), false));
                                 }
                                 if ui.small_button("Папка").clicked() {
-                                    let root = &app.library.as_ref().unwrap().root;
-                                    let res = asset_path(root, rel)
-                                        .and_then(|p| desktop::open_in_file_manager(&p));
-                                    app.report(res);
+                                    open_att = Some((rel.clone(), true));
                                 }
                             } else {
                                 ui.label(
@@ -359,14 +432,35 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
     }
 
-    ui.separator();
+    if let Some((rel, in_folder)) = open_att {
+        let root = &app.library.as_ref().unwrap().root;
+        let res = asset_path(root, &rel).and_then(|p| {
+            if in_folder {
+                desktop::open_in_file_manager(&p)
+            } else {
+                desktop::open_path(p);
+                Ok(())
+            }
+        });
+        app.report(res);
+    }
+}
 
-    // Table viewer (background-loaded CSV / n8n snapshot).
-    if entry.kind == EntryKind::Table {
-        if let Some(path) = &entry.asset {
+fn show_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    let (id, kind, asset_rel) = {
+        let detail = app.selected_detail.as_ref().unwrap();
+        (
+            detail.summary.id,
+            detail.summary.kind,
+            detail.summary.asset.clone(),
+        )
+    };
+
+    if kind == EntryKind::Table {
+        if let Some(path) = asset_rel {
             if app.table.as_ref().is_none_or(|t| t.asset() != path) {
                 let root = app.library.as_ref().unwrap().root.clone();
-                app.table = Some(TableState::start(root, path.clone(), ctx.clone()));
+                app.table = Some(TableState::start(root, path, ctx.clone()));
             }
             ui.push_id(id, |ui| match app.table.as_mut().unwrap() {
                 TableState::Loading { .. } => {
@@ -391,20 +485,31 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
     }
 
-    // Body area: native Markdown rendering or selectable plain text.
+    if app.preview_truncated {
+        ui.label(
+            RichText::new(
+                "Показаны первые 64 КиБ файла. Кнопка «Скопировать текст» копирует файл целиком.",
+            )
+            .small()
+            .color(appearance::secondary_text(ui)),
+        );
+        ui.add_space(4.);
+    }
+
     let mut joplin_nav_target: Option<String> = None;
     egui::ScrollArea::vertical()
         .id_salt("body")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            if entry.kind.supports_markdown() && !app.raw_text_view {
-                let is_joplin = entry.kind == EntryKind::Joplin;
-                let rendered = if is_joplin {
-                    joplin::rewrite_links_for_markdown(&detail.body)
+            let detail = app.selected_detail.as_ref().unwrap();
+            if kind.supports_markdown() && !app.raw_text_view {
+                let is_joplin = kind == EntryKind::Joplin;
+                let source = if is_joplin {
+                    app.rendered_markdown.as_str()
                 } else {
-                    detail.body.clone()
+                    detail.body.as_str()
                 };
-                CommonMarkViewer::new().show(ui, &mut app.markdown_cache, &rendered);
+                CommonMarkViewer::new().show(ui, &mut app.markdown_cache, source);
 
                 // Intercept `joplin://<32hex>` links so they navigate inside WorkStash instead of OS browser.
                 if is_joplin {
@@ -427,14 +532,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
     if let Some(raw_target) = joplin_nav_target {
         let item_id = raw_target.split('#').next().unwrap_or(&raw_target);
-        if let (Some(jmeta), Some(lib)) = (&detail.joplin, app.library.as_ref()) {
-            match lib.joplin_target_entry(&jmeta.batch, item_id) {
+        let batch = app
+            .selected_detail
+            .as_ref()
+            .and_then(|d| d.joplin.as_ref())
+            .map(|j| j.batch.clone());
+        if let (Some(batch), Some(lib)) = (batch, app.library.as_ref()) {
+            match lib.joplin_target_entry(&batch, item_id) {
                 Ok(Some(target_entry_id)) => {
-                    app.scope = Scope::All;
-                    app.kind_filter = None;
-                    app.select_entry(target_entry_id, true);
+                    app.navigate_to(target_entry_id, Scope::All, None);
                 }
-                Ok(None) => match lib.joplin_attachment(&jmeta.batch, item_id) {
+                Ok(None) => match lib.joplin_attachment(&batch, item_id) {
                     Ok(Some((path, _))) => desktop::open_path(path),
                     Ok(None) => {
                         app.status = "Цель ссылки отсутствует в этом экспорте.".into();

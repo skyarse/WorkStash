@@ -26,7 +26,7 @@ impl ImportJob {
                 let mut failed = 0;
                 for (index, path) in paths.into_iter().enumerate() {
                     let result = if joplin::is_archive(&path) {
-                        joplin::import(&library.root, &path)
+                        joplin::import(&mut library, &path)
                     } else {
                         library.import(section, &path).map(|()| String::new())
                     };
