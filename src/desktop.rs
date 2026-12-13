@@ -9,13 +9,15 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Picker {
     File,
     Folder,
     Joplin,
     Library,
     ExportSkill(i64),
+    BackupLibrary,
+    ExportEntry { id: i64, default_name: String },
 }
 
 /// Open a native XDG Desktop Portal file/folder dialog without blocking the UI thread.
@@ -36,6 +38,15 @@ pub fn choose_async(picker: Picker, ctx: egui::Context) -> mpsc::Receiver<Option
             Picker::ExportSkill(_) => dialog
                 .set_title("Выберите папку для экспорта навыка")
                 .pick_folder(),
+            Picker::BackupLibrary => dialog
+                .set_title("Сохранить резервную копию библиотеки")
+                .set_file_name("WorkStash-backup.tar.gz")
+                .add_filter("Архив tar.gz", &["gz", "tgz"])
+                .save_file(),
+            Picker::ExportEntry { default_name, .. } => dialog
+                .set_title("Экспортировать запись")
+                .set_file_name(&default_name)
+                .save_file(),
         };
         let _ = tx.send(chosen);
         ctx.request_repaint();

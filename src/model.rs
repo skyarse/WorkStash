@@ -164,12 +164,21 @@ pub struct SkillMeta {
 }
 
 #[derive(Clone, Debug)]
+pub struct EntryRevision {
+    pub id: i64,
+    pub title: String,
+    pub diff_summary: String,
+    pub created_at: i64,
+}
+
+#[derive(Clone, Debug)]
 pub struct EntryDetail {
     pub summary: EntrySummary,
     pub body: String,
     pub workflow_creds: Vec<WorkflowCredential>,
     pub joplin: Option<JoplinMeta>,
     pub skill: Option<SkillMeta>,
+    pub revisions: Vec<EntryRevision>,
 }
 
 #[derive(Clone, Debug)]

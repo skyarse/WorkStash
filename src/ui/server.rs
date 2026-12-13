@@ -75,6 +75,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     let scope_section = app.scope.section().unwrap_or(1);
     let mut error_msg = None;
+    let mut bulk_refresh_req: Option<(String, zeroize::Zeroizing<String>)> = None;
+
+    let matching_server_count = app.server.as_ref().map_or(0, |p| {
+        crate::remote::normalize_base_url(&p.base)
+            .ok()
+            .map_or(0, |norm| {
+                app.entries
+                    .iter()
+                    .filter(|e| {
+                        e.source
+                            .as_deref()
+                            .and_then(crate::remote::parse_source_url)
+                            .is_some_and(|(b, _, _)| b == norm)
+                    })
+                    .count()
+            })
+    });
+    let bulk_busy = app.bulk_refresh_job.is_some();
 
     if let Some(p) = app.server.as_mut() {
         let imported = &app.imported_sources;
@@ -126,12 +144,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
 
-            if ui.button("Загрузить список").clicked() {
-                p.choices.clear();
-                if let Err(e) = p.start(None, ctx.clone()) {
-                    error_msg = Some(format!("{e:#}"));
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Загрузить список").clicked() {
+                    p.choices.clear();
+                    if let Err(e) = p.start(None, ctx.clone()) {
+                        error_msg = Some(format!("{e:#}"));
+                    }
                 }
-            }
+                if matching_server_count > 0
+                    && ui
+                        .add_enabled(
+                            !bulk_busy && !p.key.trim().is_empty(),
+                            egui::Button::new(format!("Обновить все ({matching_server_count})")),
+                        )
+                        .clicked()
+                {
+                    bulk_refresh_req = Some((
+                        p.base.clone(),
+                        zeroize::Zeroizing::new(p.key.as_str().to_owned()),
+                    ));
+                }
+            });
 
             if !p.choices.is_empty() {
                 ui.add_space(4.);
@@ -179,6 +212,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if p.job.is_some() {
             ui.spinner();
         }
+    }
+
+    if let Some((base, key)) = bulk_refresh_req {
+        app.start_bulk_n8n_refresh(&base, Some(key), &ctx);
     }
 
     if let Some(msg) = error_msg {

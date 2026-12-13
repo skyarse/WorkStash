@@ -64,7 +64,37 @@ pub enum SecretTask {
         refresh: QuickRefresh,
         rx: mpsc::Receiver<Result<Zeroizing<String>>>,
     },
+    BulkRefresh {
+        base: String,
+        targets: Vec<BulkTarget>,
+        rx: mpsc::Receiver<Result<Zeroizing<String>>>,
+    },
     Delete(mpsc::Receiver<Result<()>>),
+}
+
+pub struct BulkTarget {
+    pub section: i64,
+    pub kind: Resource,
+    pub remote_id: String,
+    pub title: String,
+}
+
+pub enum BulkUpdate {
+    Item {
+        section: i64,
+        title: String,
+        result: Result<Snapshot>,
+    },
+    Finished,
+}
+
+pub struct BulkRefreshJob {
+    pub updates: mpsc::Receiver<BulkUpdate>,
+    pub done: usize,
+    pub total: usize,
+    pub updated: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
 }
 
 pub struct Draft {
@@ -192,6 +222,7 @@ pub struct App {
     pub picker_job: Option<PickerJob>,
     pub import_job: Option<ImportJob>,
     pub export_job: Option<mpsc::Receiver<Result<String>>>,
+    pub bulk_refresh_job: Option<BulkRefreshJob>,
     pub status: String,
 }
 
@@ -239,6 +270,7 @@ impl Default for App {
             picker_job: None,
             import_job: None,
             export_job: None,
+            bulk_refresh_job: None,
             status: String::new(),
         }
     }
@@ -301,6 +333,7 @@ impl App {
         self.server = None;
         self.prompt_fill = None;
         self.export_job = None;
+        self.bulk_refresh_job = None;
         self.secret_jobs.clear();
         self.secret = Zeroizing::new(String::new());
         self.query.clear();
@@ -316,7 +349,7 @@ impl App {
             self.status = "Дождитесь завершения импорта".into();
             return;
         }
-        let rx = desktop::choose_async(picker, ctx.clone());
+        let rx = desktop::choose_async(picker.clone(), ctx.clone());
         self.picker_job = Some(PickerJob { kind: picker, rx });
     }
 
@@ -771,18 +804,118 @@ impl App {
         false
     }
 
+    pub fn start_bulk_n8n_refresh(
+        &mut self,
+        base: &str,
+        key: Option<Zeroizing<String>>,
+        ctx: &egui::Context,
+    ) {
+        if self.bulk_refresh_job.is_some() {
+            self.status = "Массовое обновление уже выполняется".into();
+            return;
+        }
+        let Ok(norm_base) = remote::normalize_base_url(base) else {
+            self.status = "Некорректный адрес сервера n8n".into();
+            return;
+        };
+        let targets: Vec<BulkTarget> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let source = e.source.as_deref()?;
+                let (b, kind, remote_id) = remote::parse_source_url(source)?;
+                (b == norm_base).then(|| BulkTarget {
+                    section: e.section,
+                    kind,
+                    remote_id,
+                    title: e.title.clone(),
+                })
+            })
+            .collect();
+        if targets.is_empty() {
+            self.status = "Нет сохранённых записей для этого сервера n8n".into();
+            return;
+        }
+        if let Some(key) = key {
+            self.launch_bulk_refresh(norm_base, key, targets, ctx);
+            return;
+        }
+        let token = self
+            .n8n_profiles
+            .iter()
+            .find(|p| {
+                remote::normalize_base_url(&p.base_url)
+                    .ok()
+                    .is_some_and(|n| n == norm_base)
+            })
+            .and_then(|p| p.credential_token.clone());
+        if let Some(token) = token {
+            self.secret_jobs.push(SecretTask::BulkRefresh {
+                base: norm_base,
+                targets,
+                rx: desktop::read_secret_async(token, ctx.clone()),
+            });
+            self.status = "Загрузка ключа из системного хранилища…".into();
+        } else {
+            self.status = "Сохраните API key сервера для массового обновления".into();
+        }
+    }
+
+    fn launch_bulk_refresh(
+        &mut self,
+        base: String,
+        key: Zeroizing<String>,
+        targets: Vec<BulkTarget>,
+        ctx: &egui::Context,
+    ) {
+        let remote = match Remote::new(&base, key.as_str().to_owned()) {
+            Ok(r) => r,
+            Err(err) => {
+                self.status = format!("{err:#}");
+                return;
+            }
+        };
+        let total = targets.len();
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            for target in targets {
+                let res = remote.download(target.kind, &target.remote_id);
+                let _ = tx.send(BulkUpdate::Item {
+                    section: target.section,
+                    title: target.title,
+                    result: res,
+                });
+                ctx_clone.request_repaint();
+            }
+            let _ = tx.send(BulkUpdate::Finished);
+            ctx_clone.request_repaint();
+        });
+        self.bulk_refresh_job = Some(BulkRefreshJob {
+            updates: rx,
+            done: 0,
+            total,
+            updated: 0,
+            failed: 0,
+            errors: Vec::new(),
+        });
+        self.status.clear();
+    }
+
     fn poll_picker(&mut self, ctx: &egui::Context) {
         let Some(job) = &self.picker_job else {
             return;
         };
         match job.rx.try_recv() {
             Ok(Some(path)) => {
-                let kind = job.kind;
+                let kind = job.kind.clone();
                 self.picker_job = None;
                 let res = match kind {
                     Picker::Library => self.apply_library_path(path),
                     Picker::File | Picker::Folder | Picker::Joplin => self.import(vec![path], ctx),
                     Picker::ExportSkill(entry_id) => self.start_export_skill(entry_id, path, ctx),
+                    Picker::BackupLibrary => self.start_backup_library(path, ctx),
+                    Picker::ExportEntry { id, .. } => self.start_export_entry(id, path, ctx),
                 };
                 self.report(res);
             }
@@ -892,6 +1025,16 @@ impl App {
                         self.status = "Операция с системным хранилищем прервана".into();
                     }
                 },
+                SecretTask::BulkRefresh { base, targets, rx } => match rx.try_recv() {
+                    Ok(Ok(value)) => self.launch_bulk_refresh(base, value, targets, ctx),
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::BulkRefresh { base, targets, rx });
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Операция с системным хранилищем прервана".into();
+                    }
+                },
                 SecretTask::Delete(rx) => match rx.try_recv() {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => self.status = format!("{err:#}"),
@@ -945,6 +1088,132 @@ impl App {
         self.export_job = Some(rx);
         self.status = "Экспорт навыка…".into();
         Ok(())
+    }
+
+    fn start_backup_library(&mut self, dest: PathBuf, ctx: &egui::Context) -> Result<()> {
+        ensure!(self.export_job.is_none(), "Операция уже выполняется");
+        let lib = self.library.as_ref().context("Откройте библиотеку")?;
+        let parent = lib
+            .root
+            .parent()
+            .context("Папка библиотеки недоступна")?
+            .to_owned();
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = Library::open(&parent)
+                .and_then(|lib| lib.backup_to_archive(&dest))
+                .map(|()| {
+                    format!(
+                        "Резервная копия создана: {} (секреты из keyring в архив не входят)",
+                        dest.display()
+                    )
+                });
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+        self.export_job = Some(rx);
+        self.status = "Создание резервной копии…".into();
+        Ok(())
+    }
+
+    fn start_export_entry(
+        &mut self,
+        entry_id: i64,
+        dest: PathBuf,
+        ctx: &egui::Context,
+    ) -> Result<()> {
+        ensure!(self.export_job.is_none(), "Операция уже выполняется");
+        let lib = self.library.as_ref().context("Откройте библиотеку")?;
+        let parent = lib
+            .root
+            .parent()
+            .context("Папка библиотеки недоступна")?
+            .to_owned();
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = Library::open(&parent)
+                .and_then(|lib| lib.export_entry_file(entry_id, &dest))
+                .map(|()| format!("Экспортировано: {}", dest.display()));
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+        self.export_job = Some(rx);
+        self.status = "Экспорт записи…".into();
+        Ok(())
+    }
+
+    fn poll_bulk_refresh(&mut self) {
+        let Some(mut job) = self.bulk_refresh_job.take() else {
+            return;
+        };
+        let mut finished = false;
+        let mut any_saved = false;
+        loop {
+            match job.updates.try_recv() {
+                Ok(BulkUpdate::Item {
+                    section,
+                    title,
+                    result,
+                }) => {
+                    job.done += 1;
+                    match result {
+                        Ok(s) => {
+                            if let Some(lib) = self.library.as_mut() {
+                                match lib.snapshot(
+                                    section,
+                                    s.kind.entry_kind(),
+                                    &s.source,
+                                    &s.title,
+                                    &s.value,
+                                ) {
+                                    Ok(_) => {
+                                        job.updated += 1;
+                                        any_saved = true;
+                                    }
+                                    Err(err) => {
+                                        job.failed += 1;
+                                        if job.errors.len() < 3 {
+                                            job.errors.push(format!("{title}: {err:#}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            job.failed += 1;
+                            if job.errors.len() < 3 {
+                                job.errors.push(format!("{title}: {err:#}"));
+                            }
+                        }
+                    }
+                }
+                Ok(BulkUpdate::Finished) => {
+                    finished = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if any_saved {
+            let r = self.reload();
+            self.report(r);
+        }
+        if finished {
+            let mut summary = format!("Обновлено из n8n: {}. Ошибок: {}.", job.updated, job.failed);
+            if !job.errors.is_empty() {
+                summary.push(' ');
+                summary.push_str(&job.errors.join("; "));
+            }
+            self.status = summary;
+        } else {
+            self.bulk_refresh_job = Some(job);
+        }
     }
 
     fn poll_export(&mut self) {
@@ -1035,16 +1304,26 @@ impl App {
             }
             Some(Ok(ServerReply::Downloaded(s))) => {
                 let dest = p.destination;
-                let r = self
-                    .library
-                    .as_mut()
-                    .unwrap()
-                    .snapshot(dest, s.kind.entry_kind(), &s.source, &s.title, &s.value)
-                    .and_then(|_| self.reload());
-                if r.is_ok() {
-                    self.status = format!("Сохранено: {}", s.title);
+                let res = self.library.as_mut().unwrap().snapshot(
+                    dest,
+                    s.kind.entry_kind(),
+                    &s.source,
+                    &s.title,
+                    &s.value,
+                );
+                match res {
+                    Ok((_, diff)) => {
+                        let r = self.reload();
+                        if r.is_ok() {
+                            self.status = match diff {
+                                Some(d) => format!("Обновлено: {} — {d}", s.title),
+                                None => format!("Сохранено: {}", s.title),
+                            };
+                        }
+                        self.report(r);
+                    }
+                    Err(e) => self.status = format!("{e:#}"),
                 }
-                self.report(r);
             }
             Some(Err(e)) => self.status = format!("{e:#}"),
             None => {}
@@ -1070,6 +1349,7 @@ impl App {
         self.poll_server(ctx);
         self.poll_import();
         self.poll_export();
+        self.poll_bulk_refresh();
         self.poll_draft_autosave(ctx);
         if !self.panel.is_some_and(|p| p.kind == Panel::PromptFill) {
             self.prompt_fill = None;
@@ -1087,6 +1367,7 @@ impl App {
 
         if self.import_job.is_some()
             || self.export_job.is_some()
+            || self.bulk_refresh_job.is_some()
             || !self.secret_jobs.is_empty()
             || !self.status.is_empty()
         {
@@ -1101,10 +1382,20 @@ impl App {
                         );
                     });
                 }
+                if let Some(job) = &self.bulk_refresh_job {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(format!("Обновление n8n: {} из {}", job.done, job.total));
+                        ui.add(
+                            egui::ProgressBar::new(job.done as f32 / job.total.max(1) as f32)
+                                .desired_width(130.),
+                        );
+                    });
+                }
                 if self.export_job.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Выполняется экспорт…");
+                        ui.label("Выполняется экспорт / резервное копирование…");
                     });
                 }
                 if !self.secret_jobs.is_empty() {

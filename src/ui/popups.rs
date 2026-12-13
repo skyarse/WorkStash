@@ -53,6 +53,27 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let r = a.settings(ui);
                 app.report(r);
             }
+            if app.library.is_some() {
+                ui.separator();
+                ui.label("Резервное копирование");
+                if ui
+                    .add_enabled(
+                        app.picker_job.is_none() && app.export_job.is_none(),
+                        egui::Button::new("Создать резервную копию…"),
+                    )
+                    .clicked()
+                {
+                    app.panel = None;
+                    app.start_picker(Picker::BackupLibrary, ctx);
+                }
+                ui.label(
+                    RichText::new(
+                        "Снимок базы и файлов сохраняется в .tar.gz без закрытия окна. Секреты из системного keyring в архив не входят.",
+                    )
+                    .small()
+                    .weak(),
+                );
+            }
         }
         Panel::Server => server::show(app, ui),
         Panel::Section | Panel::RenameSection => {

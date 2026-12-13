@@ -1,7 +1,11 @@
-use crate::model::EntryKind;
+use crate::{library::extract_workflow_credentials, model::EntryKind};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
-use std::{collections::HashSet, io::Read, time::Duration};
+use std::{
+    collections::{BTreeSet, HashSet},
+    io::Read,
+    time::Duration,
+};
 use url::Url;
 use zeroize::Zeroizing;
 
@@ -245,6 +249,111 @@ pub fn parse_source_url(source: &str) -> Option<(String, Resource, String)> {
     };
     base.set_path(&base_path);
     Some((base.to_string().trim_end_matches('/').to_owned(), kind, id))
+}
+
+/// Build a concise human-readable diff summary between an existing snapshot and a refreshed one.
+pub fn diff_snapshots(kind: EntryKind, old_val: &Value, new_val: &Value) -> String {
+    match kind {
+        EntryKind::Workflow => {
+            let old_nodes: BTreeSet<&str> = old_val["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n["name"].as_str())
+                .collect();
+            let new_nodes: BTreeSet<&str> = new_val["nodes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|n| n["name"].as_str())
+                .collect();
+            let added_nodes: Vec<&str> = new_nodes.difference(&old_nodes).copied().collect();
+            let removed_nodes: Vec<&str> = old_nodes.difference(&new_nodes).copied().collect();
+
+            let old_creds: BTreeSet<String> = extract_workflow_credentials(old_val)
+                .into_iter()
+                .map(|c| format!("{} ({})", c.name, c.cred_type))
+                .collect();
+            let new_creds: BTreeSet<String> = extract_workflow_credentials(new_val)
+                .into_iter()
+                .map(|c| format!("{} ({})", c.name, c.cred_type))
+                .collect();
+            let added_creds: Vec<&str> = new_creds
+                .difference(&old_creds)
+                .map(String::as_str)
+                .collect();
+            let removed_creds: Vec<&str> = old_creds
+                .difference(&new_creds)
+                .map(String::as_str)
+                .collect();
+
+            let mut parts = Vec::new();
+            if !added_nodes.is_empty() {
+                parts.push(format!(
+                    "+узлы ({}): {}",
+                    added_nodes.len(),
+                    added_nodes.join(", ")
+                ));
+            }
+            if !removed_nodes.is_empty() {
+                parts.push(format!(
+                    "-узлы ({}): {}",
+                    removed_nodes.len(),
+                    removed_nodes.join(", ")
+                ));
+            }
+            if !added_creds.is_empty() {
+                parts.push(format!("+credentials: {}", added_creds.join(", ")));
+            }
+            if !removed_creds.is_empty() {
+                parts.push(format!("-credentials: {}", removed_creds.join(", ")));
+            }
+            if parts.is_empty() {
+                if old_val == new_val {
+                    "Без изменений".into()
+                } else {
+                    "Обновлены параметры узлов".into()
+                }
+            } else {
+                parts.join(" · ")
+            }
+        }
+        EntryKind::Table => {
+            let old_rows = old_val["rows"].as_array().map_or(0, Vec::len) as isize;
+            let new_rows = new_val["rows"].as_array().map_or(0, Vec::len) as isize;
+            let delta = new_rows - old_rows;
+            let old_cols: BTreeSet<&str> = old_val["table"]["columns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["name"].as_str())
+                .collect();
+            let new_cols: BTreeSet<&str> = new_val["table"]["columns"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| c["name"].as_str())
+                .collect();
+            let added_cols: Vec<&str> = new_cols.difference(&old_cols).copied().collect();
+            let removed_cols: Vec<&str> = old_cols.difference(&new_cols).copied().collect();
+            let mut parts = Vec::new();
+            if delta > 0 {
+                parts.push(format!("строк: {old_rows} → {new_rows} (+{delta})"));
+            } else if delta < 0 {
+                parts.push(format!("строк: {old_rows} → {new_rows} ({delta})"));
+            } else {
+                parts.push(format!("строк: {new_rows} (без изменений)"));
+            }
+            if !added_cols.is_empty() {
+                parts.push(format!("+колонки: {}", added_cols.join(", ")));
+            }
+            if !removed_cols.is_empty() {
+                parts.push(format!("-колонки: {}", removed_cols.join(", ")));
+            }
+            parts.join(" · ")
+        }
+        _ => "Обновлено".into(),
+    }
 }
 
 fn percent_decode(input: &str) -> Option<String> {

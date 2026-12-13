@@ -1,6 +1,6 @@
 use crate::model::{
-    DraftRecord, EntryDetail, EntryKind, EntrySummary, JoplinAttachment, JoplinMeta, N8nProfile,
-    SkillMeta, WorkflowCredential,
+    DraftRecord, EntryDetail, EntryKind, EntryRevision, EntrySummary, JoplinAttachment, JoplinMeta,
+    N8nProfile, SkillMeta, WorkflowCredential,
 };
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -8,17 +8,19 @@ use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
-    io::Read,
+    io::{Read, Write},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 pub const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_IMPORT_FILES: usize = 10_000;
 pub const PREVIEW_LIMIT: usize = 64 * 1024;
 const WORKFLOW_JSON_LIMIT: u64 = 32 * 1024 * 1024;
+const MAX_WORKFLOW_REVISIONS: usize = 5;
+const MAX_TABLE_REVISIONS: usize = 3;
 
 pub struct Library {
     pub root: PathBuf,
@@ -210,13 +212,188 @@ impl Library {
         } else {
             None
         };
+        let revisions = if matches!(summary.kind, EntryKind::Workflow | EntryKind::Table) {
+            self.entry_revisions(id)?
+        } else {
+            Vec::new()
+        };
         Ok(Some(EntryDetail {
             summary,
             body,
             workflow_creds,
             joplin,
             skill,
+            revisions,
         }))
+    }
+
+    pub fn entry_revisions(&self, entry_id: i64) -> Result<Vec<EntryRevision>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id, title, diff_summary, created_at
+             FROM entry_revisions
+             WHERE entry_id = ?
+             ORDER BY id DESC",
+        )?;
+        let rows = stmt.query_map([entry_id], |r| {
+            Ok(EntryRevision {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                diff_summary: r.get(2)?,
+                created_at: r.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn rollback_revision(&mut self, entry_id: i64, revision_id: i64) -> Result<()> {
+        let tx = self.db.transaction()?;
+        let current: Option<(String, String, String, Option<String>, i64)> = tx
+            .query_row(
+                "SELECT kind, title, body, asset, updated_at FROM entries WHERE id = ?",
+                [entry_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        let Some((kind_str, cur_title, cur_body, cur_asset, cur_updated)) = current else {
+            bail!("Запись недоступна");
+        };
+        let kind = EntryKind::from_db_str(&kind_str);
+        let rev: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT title, body, asset FROM entry_revisions WHERE id = ? AND entry_id = ?",
+                params![revision_id, entry_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((rev_title, rev_body, rev_asset)) = rev else {
+            bail!("Версия недоступна");
+        };
+        let rev_path = asset_path(&self.root, &rev_asset)?;
+        let creds = if kind == EntryKind::Workflow {
+            let bytes = fs::read(&rev_path)?;
+            serde_json::from_slice::<Value>(&bytes)
+                .map(|v| extract_workflow_credentials(&v))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let now = unix_now();
+        tx.execute(
+            "DELETE FROM entry_revisions WHERE id = ? AND entry_id = ?",
+            params![revision_id, entry_id],
+        )?;
+        if let Some(old_asset) = cur_asset {
+            tx.execute(
+                "INSERT INTO entry_revisions(entry_id, title, body, asset, diff_summary, created_at)
+                 VALUES(?, ?, ?, ?, ?, ?)",
+                params![
+                    entry_id,
+                    cur_title,
+                    cur_body,
+                    old_asset,
+                    "До отката",
+                    cur_updated
+                ],
+            )?;
+        }
+        tx.execute(
+            "UPDATE entries SET title = ?, body = ?, asset = ?, updated_at = ? WHERE id = ?",
+            params![&rev_title, &rev_body, &rev_asset, now, entry_id],
+        )?;
+        replace_workflow_credentials(&tx, entry_id, &creds)?;
+        let tags = load_entry_tags(&tx, entry_id)?;
+        upsert_fts_row(&tx, entry_id, &rev_title, &rev_body, &tags)?;
+        let pruned = prune_revisions_tx(&tx, entry_id, revision_limit(kind))?;
+        tx.commit()?;
+
+        for asset in pruned {
+            remove_owned_asset_dir(&self.root, &asset);
+        }
+        Ok(())
+    }
+
+    pub fn backup_to_archive(&self, dest: &Path) -> Result<()> {
+        let parent = dest.parent().context("Не найдена папка назначения")?;
+        ensure!(parent.is_dir(), "Выберите существующую папку");
+        let parent_real = parent.canonicalize()?;
+        ensure!(
+            !parent_real.starts_with(&self.root),
+            "Сохраните резервную копию вне папки библиотеки"
+        );
+        let staging = tempfile::tempdir()?;
+        let db_copy = staging.path().join("catalog.sqlite3");
+        let db_copy_str = db_copy
+            .to_str()
+            .context("Временный путь не в UTF-8")?
+            .replace('\'', "''");
+        self.db
+            .execute_batch(&format!("VACUUM INTO '{db_copy_str}';"))?;
+
+        let tmp_archive = tempfile::NamedTempFile::new_in(&parent_real)?;
+        {
+            let gz = flate2::write::GzEncoder::new(
+                tmp_archive.as_file(),
+                flate2::Compression::default(),
+            );
+            let mut tar = tar::Builder::new(gz);
+            tar.append_path_with_name(&db_copy, "WorkStash.library/catalog.sqlite3")?;
+            let files_dir = self.root.join("files");
+            if files_dir.is_dir() {
+                append_dir_to_tar(&mut tar, &files_dir, &self.root)?;
+            }
+            let gz = tar.into_inner()?;
+            gz.finish()?;
+            tmp_archive.as_file().flush()?;
+        }
+        tmp_archive.persist(dest)?;
+        Ok(())
+    }
+
+    pub fn export_entry_file(&self, id: i64, dest: &Path) -> Result<()> {
+        let parent = dest.parent().context("Не найдена папка назначения")?;
+        ensure!(parent.is_dir(), "Выберите существующую папку");
+        let parent_real = parent.canonicalize()?;
+        ensure!(
+            !parent_real.starts_with(&self.root),
+            "Выберите папку вне библиотеки WorkStash"
+        );
+        let row: Option<(String, Option<String>)> = self
+            .db
+            .query_row("SELECT kind, asset FROM entries WHERE id = ?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((kind_str, asset)) = row else {
+            bail!("Запись недоступна");
+        };
+        let kind = EntryKind::from_db_str(&kind_str);
+        if matches!(
+            kind,
+            EntryKind::Note
+                | EntryKind::Prompt
+                | EntryKind::Joplin
+                | EntryKind::Document
+                | EntryKind::Skill
+        ) {
+            let text = self
+                .full_entry_text(id)?
+                .context("Текст записи недоступен")?;
+            crate::app::write_atomic(dest, text.as_bytes())?;
+        } else if let Some(rel) = asset {
+            let src = asset_path(&self.root, &rel)?;
+            ensure!(
+                src.is_file(),
+                "Экспорт файла доступен только для одиночных файлов"
+            );
+            let mut tmp = tempfile::NamedTempFile::new_in(&parent_real)?;
+            let mut reader = fs::File::open(&src)?;
+            std::io::copy(&mut reader, &mut tmp)?;
+            tmp.persist(dest)?;
+        } else {
+            bail!("У этой записи нет файла для экспорта");
+        }
+        Ok(())
     }
 
     fn load_skill_meta(&self, relative: &str) -> Result<SkillMeta> {
@@ -746,7 +923,7 @@ impl Library {
         source: &str,
         title: &str,
         value: &Value,
-    ) -> Result<i64> {
+    ) -> Result<(i64, Option<String>)> {
         let creds = if kind == EntryKind::Workflow {
             extract_workflow_credentials(value)
         } else {
@@ -771,19 +948,38 @@ impl Library {
 
         let now = unix_now();
         let tx = self.db.transaction()?;
-        let previous: Option<(i64, Option<String>)> = tx
+        let previous: Option<(i64, String, String, Option<String>, i64)> = tx
             .query_row(
-                "SELECT id, asset FROM entries WHERE source = ?",
+                "SELECT id, title, body, asset, updated_at FROM entries WHERE source = ?",
                 [source],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
             )
             .optional()?;
 
-        let entry_id = if let Some((existing_id, _)) = &previous {
+        let mut diff_summary = None;
+        let mut pruned_assets = Vec::new();
+        let entry_id = if let Some((existing_id, old_title, old_body, old_asset, old_updated)) =
+            &previous
+        {
+            if let Some(old_rel) = old_asset {
+                let diff = asset_path(&self.root, old_rel)
+                    .ok()
+                    .and_then(|p| fs::read(p).ok())
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .map(|old_val| crate::remote::diff_snapshots(kind, &old_val, value))
+                    .unwrap_or_else(|| "Обновлено".into());
+                tx.execute(
+                    "INSERT INTO entry_revisions(entry_id, title, body, asset, diff_summary, created_at)
+                     VALUES(?, ?, ?, ?, ?, ?)",
+                    params![existing_id, old_title, old_body, old_rel, &diff, old_updated],
+                )?;
+                diff_summary = Some(diff);
+            }
             tx.execute(
                 "UPDATE entries SET title = ?, body = ?, asset = ?, updated_at = ? WHERE id = ?",
                 params![title, body, relative, now, existing_id],
             )?;
+            pruned_assets = prune_revisions_tx(&tx, *existing_id, revision_limit(kind))?;
             *existing_id
         } else {
             tx.execute(
@@ -799,13 +995,12 @@ impl Library {
         tx.commit()?;
         let _ = stage.keep();
 
-        // Remove the superseded snapshot only after the DB commit succeeds.
-        if let Some((_, Some(old_asset))) = previous {
+        for old_asset in pruned_assets {
             if old_asset != relative {
                 remove_owned_asset_dir(&self.root, &old_asset);
             }
         }
-        Ok(entry_id)
+        Ok((entry_id, diff_summary))
     }
 
     pub fn n8n_profiles(&self) -> Result<Vec<N8nProfile>> {
@@ -961,6 +1156,13 @@ fn delete_entries_tx(tx: &Transaction<'_>, ids: &[i64]) -> Result<DeleteCleanup>
         }
         if let Some(rel) = asset {
             cleanup.assets_to_remove.push(rel);
+        }
+        {
+            let mut stmt = tx.prepare("SELECT asset FROM entry_revisions WHERE entry_id = ?")?;
+            let rev_assets = stmt.query_map([id], |r| r.get::<_, String>(0))?;
+            for rev_asset in rev_assets {
+                cleanup.assets_to_remove.push(rev_asset?);
+            }
         }
         if let Some(batch) = tx
             .query_row(
@@ -1153,6 +1355,17 @@ fn migrate(db: &mut Connection, root: &Path) -> Result<()> {
             base_url TEXT NOT NULL UNIQUE,
             credential_token TEXT
          );
+         CREATE TABLE IF NOT EXISTS entry_revisions(
+            id INTEGER PRIMARY KEY,
+            entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            asset TEXT NOT NULL,
+            diff_summary TEXT NOT NULL DEFAULT '',
+            created_at INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_entry_revisions_entry
+            ON entry_revisions(entry_id, id DESC);
          CREATE VIRTUAL TABLE IF NOT EXISTS entries_fts USING fts5(
             title,
             body,
@@ -1607,6 +1820,50 @@ fn collect_skill_files(root: &Path, dir: &Path, out: &mut Vec<String>, limit: us
     }
 }
 
+fn revision_limit(kind: EntryKind) -> usize {
+    match kind {
+        EntryKind::Table => MAX_TABLE_REVISIONS,
+        _ => MAX_WORKFLOW_REVISIONS,
+    }
+}
+
+fn prune_revisions_tx(tx: &Transaction<'_>, entry_id: i64, keep: usize) -> Result<Vec<String>> {
+    let mut stmt =
+        tx.prepare("SELECT id, asset FROM entry_revisions WHERE entry_id = ? ORDER BY id DESC")?;
+    let rows: Vec<(i64, String)> = stmt
+        .query_map([entry_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut pruned = Vec::new();
+    for (rev_id, asset) in rows.into_iter().skip(keep) {
+        tx.execute("DELETE FROM entry_revisions WHERE id = ?", [rev_id])?;
+        pruned.push(asset);
+    }
+    Ok(pruned)
+}
+
+fn append_dir_to_tar<W: Write>(
+    tar: &mut tar::Builder<W>,
+    dir: &Path,
+    lib_root: &Path,
+) -> Result<()> {
+    for child in fs::read_dir(dir)? {
+        let child = child?;
+        let path = child.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            append_dir_to_tar(tar, &path, lib_root)?;
+        } else if meta.is_file() {
+            let rel = path.strip_prefix(lib_root)?;
+            let archive_path = Path::new("WorkStash.library").join(rel);
+            tar.append_path_with_name(&path, archive_path)?;
+        }
+    }
+    Ok(())
+}
+
 fn remove_owned_asset_dir(root: &Path, relative: &str) {
     let Ok(files_root) = root.join("files").canonicalize() else {
         return;
@@ -1671,31 +1928,53 @@ mod tests {
     }
 
     #[test]
-    fn refresh_updates_entry_preserves_section_and_cleans_old_snapshot() -> Result<()> {
+    fn refresh_updates_entry_preserves_section_revisions_and_prunes_old_snapshots() -> Result<()> {
         let d = tempfile::tempdir()?;
         let mut db = Library::open(d.path())?;
         let s = db.add_section("A")?;
-        db.snapshot(
+        let (entry_id, diff0) = db.snapshot(
             s,
             EntryKind::Workflow,
             "remote:1",
             "Old",
-            &serde_json::json!({"nodes":[]}),
+            &serde_json::json!({"nodes":[{"name":"Trigger"}]}),
         )?;
-        let old_asset = db.entry_summaries()?[0].asset.clone().unwrap();
-        db.snapshot(
+        assert!(diff0.is_none());
+        let first_asset = db.entry_summaries()?[0].asset.clone().unwrap();
+
+        let (_, diff1) = db.snapshot(
             1,
             EntryKind::Workflow,
             "remote:1",
             "New",
-            &serde_json::json!({"nodes":[]}),
+            &serde_json::json!({"nodes":[{"name":"Trigger"},{"name":"HTTP"}]}),
         )?;
+        assert!(diff1.unwrap().contains("+узлы (1): HTTP"));
         let entries = db.entry_summaries()?;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].title, "New");
         assert_eq!(entries[0].section, s);
-        assert!(!db.root.join(&old_asset).exists());
-        assert!(db.root.join(entries[0].asset.as_ref().unwrap()).exists());
+        // Previous snapshot is retained in entry_revisions for rollback.
+        assert!(db.root.join(&first_asset).exists());
+        let revs = db.entry_revisions(entry_id)?;
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].title, "Old");
+
+        // Rollback restores "Old".
+        db.rollback_revision(entry_id, revs[0].id)?;
+        assert_eq!(db.entry_summaries()?[0].title, "Old");
+
+        // Exceeding MAX_WORKFLOW_REVISIONS prunes oldest revision files cleanly.
+        for i in 0..7 {
+            db.snapshot(
+                s,
+                EntryKind::Workflow,
+                "remote:1",
+                &format!("V{i}"),
+                &serde_json::json!({"nodes":[{"name":format!("N{i}")}]}),
+            )?;
+        }
+        assert_eq!(db.entry_revisions(entry_id)?.len(), MAX_WORKFLOW_REVISIONS);
         Ok(())
     }
 
@@ -1975,6 +2254,60 @@ mod tests {
         assert!(reopened.search_ids("MigratedTag")?.contains(&note_id));
         let detail = reopened.entry_detail(note_id)?.unwrap();
         assert_eq!(detail.summary.tags, vec!["MigratedTag"]);
+        Ok(())
+    }
+
+    #[test]
+    fn hot_backup_creates_restorable_archive_and_entry_export_writes_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let note_id = lib.save_text(
+            None,
+            1,
+            EntryKind::Prompt,
+            "My Prompt",
+            "Hello {{name}}",
+            &["work".into()],
+        )?;
+        let (tbl_id, _) = lib.snapshot(
+            1,
+            EntryKind::Table,
+            "https://n8n.example/api/v1/data-tables/t1",
+            "Users",
+            &serde_json::json!({"table":{"columns":[{"name":"id"}]},"rows":[{"id":1}]}),
+        )?;
+        let (_, tbl_diff) = lib.snapshot(
+            1,
+            EntryKind::Table,
+            "https://n8n.example/api/v1/data-tables/t1",
+            "Users",
+            &serde_json::json!({"table":{"columns":[{"name":"id"},{"name":"email"}]},"rows":[{"id":1},{"id":2},{"id":3}]}),
+        )?;
+        let tbl_diff = tbl_diff.unwrap();
+        assert!(tbl_diff.contains("+2"));
+        assert!(tbl_diff.contains("+колонки: email"));
+
+        let out_dir = tempfile::tempdir()?;
+        let backup_path = out_dir.path().join("backup.tar.gz");
+        lib.backup_to_archive(&backup_path)?;
+
+        // Unpack the hot backup into a fresh directory and open it as a valid Library.
+        let restore_dir = tempfile::tempdir()?;
+        let gz = flate2::read::GzDecoder::new(fs::File::open(&backup_path)?);
+        let mut archive = tar::Archive::new(gz);
+        archive.unpack(restore_dir.path())?;
+        let restored = Library::open(restore_dir.path())?;
+        assert_eq!(restored.entry_summaries()?.len(), 2);
+        assert!(restored.search_ids("work")?.contains(&note_id));
+
+        // Single-entry export for markdown & json.
+        let md_out = out_dir.path().join("prompt.md");
+        lib.export_entry_file(note_id, &md_out)?;
+        assert_eq!(fs::read_to_string(&md_out)?, "Hello {{name}}");
+        let json_out = out_dir.path().join("table.json");
+        lib.export_entry_file(tbl_id, &json_out)?;
+        let exported_json: Value = serde_json::from_str(&fs::read_to_string(&json_out)?)?;
+        assert_eq!(exported_json["rows"].as_array().unwrap().len(), 3);
         Ok(())
     }
 }
