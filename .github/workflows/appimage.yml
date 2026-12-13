@@ -129,9 +129,14 @@ jobs:
         id: screenshots
         if: github.ref != 'refs/heads/main'
         run: |
-          if [ ! -f docs/screenshots/light.png ] || [ ! -f docs/screenshots/dark.png ]; then
+          if [ ! -f docs/screenshots/light.png ]; then
             xvfb-run -a --server-args="-screen 0 1180x760x24 -nolisten tcp" \
-              python3 scripts/capture-screenshots.py dist/WorkStash-x86_64.AppImage dist-screenshots
+              python3 scripts/capture-screenshots.py dist/WorkStash-x86_64.AppImage dist-screenshots light
+            printf 'captured=true\n' >> "$GITHUB_OUTPUT"
+          fi
+          if [ ! -f docs/screenshots/dark.png ]; then
+            xvfb-run -a --server-args="-screen 0 1180x760x24 -nolisten tcp" \
+              python3 scripts/capture-screenshots.py dist/WorkStash-x86_64.AppImage dist-screenshots dark
             printf 'captured=true\n' >> "$GITHUB_OUTPUT"
           fi
 

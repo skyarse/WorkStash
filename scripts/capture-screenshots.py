@@ -97,7 +97,7 @@ Summarize changes for **{{project}}** `{{version}}` for a technical changelog.
     con.close()
 
 
-def capture_theme(binary: Path, cfg_dir: Path, theme: str, out_file: Path) -> None:
+def capture_theme(binary: Path, cfg_dir: Path, theme: str, out_file: Path, click_y: int) -> None:
     (cfg_dir / "workstash/theme").write_text(theme)
     env = os.environ.copy()
     env.pop("WAYLAND_DISPLAY", None)
@@ -119,28 +119,34 @@ def capture_theme(binary: Path, cfg_dir: Path, theme: str, out_file: Path) -> No
             time.sleep(0.25)
         if not win_id:
             raise RuntimeError("WorkStash window did not appear")
-        time.sleep(1.2)
-        # Click the first entry row in the center catalog pane so the details pane is populated.
+        time.sleep(1.5)
         x11 = ctypes.CDLL("libX11.so.6")
         xtst = ctypes.CDLL("libXtst.so.6")
         x11.XOpenDisplay.restype = ctypes.c_void_p
         dpy = x11.XOpenDisplay(env["DISPLAY"].encode())
         if dpy:
-            xtst.XTestFakeMotionEvent(ctypes.c_void_p(dpy), -1, 390, 225, 0)
+            xtst.XTestFakeMotionEvent(ctypes.c_void_p(dpy), -1, 390, click_y, 0)
             xtst.XTestFakeButtonEvent(ctypes.c_void_p(dpy), 1, 1, 0)
             xtst.XTestFakeButtonEvent(ctypes.c_void_p(dpy), 1, 0, 0)
             x11.XFlush(ctypes.c_void_p(dpy))
-            time.sleep(0.8)
+            time.sleep(1.0)
             x11.XCloseDisplay(ctypes.c_void_p(dpy))
-        subprocess.run(["import", "-window", win_id, str(out_file)], env=env, check=True)
+        for _ in range(8):
+            subprocess.run(["import", "-window", "root", str(out_file)], env=env, check=True)
+            if out_file.stat().st_size > 15_000:
+                return
+            time.sleep(0.8)
+        raise RuntimeError(f"Captured blank screenshot for {theme}: {out_file.stat().st_size} bytes")
     finally:
         app.kill()
         app.wait(timeout=5)
+        time.sleep(0.6)
 
 
 def main() -> None:
     binary = Path(sys.argv[1]).resolve()
     out_dir = Path(sys.argv[2]).resolve()
+    theme = sys.argv[3] if len(sys.argv) > 3 else "all"
     out_dir.mkdir(parents=True, exist_ok=True)
     base = Path(tempfile.mkdtemp(prefix="ws-shot-"))
     try:
@@ -150,8 +156,10 @@ def main() -> None:
         (cfg / "workstash").mkdir(parents=True)
         (cfg / "workstash/library").write_text(str(lib_parent))
         (cfg / "workstash/lang").write_text("en")
-        capture_theme(binary, cfg, "light", out_dir / "light.png")
-        capture_theme(binary, cfg, "dark", out_dir / "dark.png")
+        if theme in ("all", "light"):
+            capture_theme(binary, cfg, "light", out_dir / "light.png", 225)
+        if theme in ("all", "dark"):
+            capture_theme(binary, cfg, "dark", out_dir / "dark.png", 225)
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
