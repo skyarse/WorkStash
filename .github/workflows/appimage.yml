@@ -2,22 +2,24 @@ name: Build AppImage
 
 on:
   push:
-    branches: [dev]
+    branches: [main, dev]
   pull_request:
-    branches: [dev]
+    branches: [main, dev]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: appimage-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   appimage:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      tag: ${{ steps.package.outputs.tag }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,9 +32,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             desktop-file-utils \
             squashfs-tools \
+            zsync \
             xvfb \
             xauth \
             x11-utils \
+            imagemagick \
             libgl1-mesa-dri \
             libegl1 \
             libgl1 \
@@ -41,6 +45,7 @@ jobs:
             libxcursor1 \
             libxi6 \
             libxrandr2 \
+            libxtst6 \
             xdg-utils
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
           rustup default 1.100.1
@@ -66,6 +71,7 @@ jobs:
           desktop-file-validate packaging/io.github.skyarse.WorkStash.desktop
 
       - name: Package AppImage
+        id: package
         env:
           ARCH: x86_64
           APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -86,9 +92,23 @@ jobs:
           chmod +x "$RUNNER_TEMP/appimagetool"
 
           mkdir -p dist
-          "$RUNNER_TEMP/appimagetool" --no-appstream AppDir dist/WorkStash-x86_64.AppImage
-          chmod +x dist/WorkStash-x86_64.AppImage
-          (cd dist && sha256sum WorkStash-x86_64.AppImage > WorkStash-x86_64.AppImage.sha256)
+          version=$(target/release/workstash --version)
+          appimage=dist/WorkStash-x86_64.AppImage
+          update_info="gh-releases-zsync|${GITHUB_REPOSITORY%/*}|${GITHUB_REPOSITORY#*/}|latest|${appimage##*/}.zsync"
+          file_url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$version/${appimage##*/}"
+          (
+            cd dist
+            "$RUNNER_TEMP/appimagetool" --no-appstream --updateinformation "$update_info" \
+              --file-url "$file_url" ../AppDir "${appimage##*/}"
+          )
+          chmod +x "$appimage"
+          test "$("$appimage" --version)" = "$version"
+          test "$(env -u APPIMAGE_EXTRACT_AND_RUN "$appimage" --appimage-updateinformation)" = "$update_info"
+          appimage_sha1=$(sha1sum "$appimage" | cut -d ' ' -f 1)
+          grep -aFxq "URL: $file_url" "$appimage.zsync"
+          grep -aFxq "SHA-1: $appimage_sha1" "$appimage.zsync"
+          (cd dist && sha256sum WorkStash-x86_64.AppImage WorkStash-x86_64.AppImage.zsync > SHA256SUMS)
+          printf 'tag=v%s\n' "$version" >> "$GITHUB_OUTPUT"
 
       - name: Smoke test AppImage window
         run: |
@@ -105,9 +125,91 @@ jobs:
             exit 1
           '
 
+      - name: Capture missing docs screenshots
+        id: screenshots
+        if: github.ref != 'refs/heads/main'
+        run: |
+          if [ ! -f docs/screenshots/light.png ] || [ ! -f docs/screenshots/dark.png ]; then
+            xvfb-run -a --server-args="-screen 0 1180x760x24 -nolisten tcp" \
+              python3 scripts/capture-screenshots.py dist/WorkStash-x86_64.AppImage dist-screenshots
+            printf 'captured=true\n' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload captured screenshots
+        if: steps.screenshots.outputs.captured == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: WorkStash-screenshots
+          path: dist-screenshots/
+          if-no-files-found: error
+
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: WorkStash-x86_64-AppImage
           path: dist/
           if-no-files-found: error
+
+  security:
+    needs: [appimage]
+    permissions:
+      contents: read
+      security-events: write
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@9dac9ef4706b97963e5b0af1f59bdcafb7a73916 # v1.0.0
+    with:
+      title: Trivy pre-release scan (${{ github.ref_name }})
+      appimage-artifact: WorkStash-x86_64-AppImage
+      sarif-category: workstash
+
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [appimage, security]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    concurrency:
+      group: release-main
+      cancel-in-progress: false
+    steps:
+      - name: Download tested AppImage
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: WorkStash-x86_64-AppImage
+          path: dist
+
+      - name: Publish GitHub Release
+        shell: bash
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.appimage.outputs.tag }}
+        run: |
+          set -euo pipefail
+          sha256sum --check SHA256SUMS
+
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
+            if [[ "$draft" == 'false' ]]; then
+              echo "Release $RELEASE_TAG is already published."
+              exit 0
+            fi
+            echo "A draft release already exists for $RELEASE_TAG." >&2
+            exit 1
+          fi
+
+          tag_exists=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" |
+            jq -r --arg ref "refs/tags/$RELEASE_TAG" 'any(.[]; .ref == $ref)')
+          tag_options=(--target "$GITHUB_SHA")
+          if [[ "$tag_exists" == 'true' ]]; then
+            tagged_commit=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq '.sha')
+            if [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
+              echo "Tag $RELEASE_TAG points to a different commit." >&2
+              exit 1
+            fi
+            tag_options=(--verify-tag)
+          fi
+
+          gh release create "$RELEASE_TAG" "${tag_options[@]}" \
+            --title "WorkStash $RELEASE_TAG" --generate-notes \
+            WorkStash-x86_64.AppImage WorkStash-x86_64.AppImage.zsync SHA256SUMS
