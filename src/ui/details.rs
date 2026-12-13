@@ -1,18 +1,20 @@
 use crate::{
-    app::{App, Draft, SecretTask},
+    app::{App, Draft, PromptFillState, SecretTask},
     appearance,
     catalog::Scope,
-    desktop, joplin,
+    desktop::{self, Picker},
+    joplin,
     library::asset_path,
     model::EntryKind,
     panel::{OpenPanel, Panel},
-    remote,
+    prompt, remote,
     table::TableState,
     ui::{editor, favorite_label},
 };
 use anyhow::{Context, Result};
 use eframe::egui::{self, OutputCommand, RichText};
 use egui_commonmark::CommonMarkViewer;
+use std::collections::HashMap;
 use zeroize::Zeroizing;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -64,6 +66,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if show_workflow_credentials(app, ui) {
         return;
     }
+    show_skill_meta(app, ui);
     show_joplin_meta(app, ui);
 
     ui.separator();
@@ -78,11 +81,13 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
     let mut open_html = false;
     let mut refresh_n8n = false;
     let mut copy_text = false;
+    let mut export_skill = false;
     let mut toggle_fav = false;
+    let mut prompt_fill_btn = None;
     let mut mover = None;
     let mut deleter = None;
 
-    let (id, section, kind, has_asset, is_html, favorite, is_n8n_remote) = {
+    let (id, section, kind, has_asset, is_html, favorite, is_n8n_remote, has_prompt_vars) = {
         let detail = app.selected_detail.as_ref().unwrap();
         let entry = &detail.summary;
         (
@@ -96,6 +101,7 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
                 .source
                 .as_deref()
                 .is_some_and(|s| remote::parse_source_url(s).is_some()),
+            entry.kind == EntryKind::Prompt && !prompt::extract_variables(&detail.body).is_empty(),
         )
     };
 
@@ -104,6 +110,9 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
             open_html = ui
                 .add(appearance::primary_button(ui, "Открыть HTML в браузере"))
                 .clicked();
+        } else if has_prompt_vars {
+            prompt_fill_btn =
+                Some(ui.add(appearance::primary_button(ui, "Заполнить и скопировать")));
         } else if has_asset {
             let label = if matches!(kind, EntryKind::Folder | EntryKind::Skill) {
                 "Открыть папку"
@@ -111,6 +120,17 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
                 "Открыть файл"
             };
             open_item = ui.add(appearance::primary_button(ui, label)).clicked();
+        }
+        if kind == EntryKind::Skill
+            && has_asset
+            && ui
+                .add_enabled(
+                    app.picker_job.is_none() && app.export_job.is_none(),
+                    egui::Button::new("Экспортировать скилл…"),
+                )
+                .clicked()
+        {
+            export_skill = true;
         }
         if kind.is_editable() && ui.button("Редактировать").clicked() {
             open_editor = true;
@@ -123,8 +143,15 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
         {
             refresh_n8n = true;
         }
-        if kind.is_text() && ui.button("Скопировать текст").clicked() {
-            copy_text = true;
+        if kind.is_text() {
+            let copy_label = if kind == EntryKind::Prompt {
+                "Копировать"
+            } else {
+                "Скопировать текст"
+            };
+            if ui.button(copy_label).clicked() {
+                copy_text = true;
+            }
         }
         if kind.supports_markdown() {
             let label = if app.raw_text_view {
@@ -226,6 +253,28 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
                 Err(err) => app.status = format!("{err:#}"),
             }
         }
+    }
+
+    if let Some(button) = prompt_fill_btn {
+        if button.clicked() {
+            let detail = app.selected_detail.as_ref().unwrap();
+            let vars = prompt::extract_variables(&detail.body);
+            let mut values = HashMap::with_capacity(vars.len());
+            for v in &vars {
+                values.insert(v.clone(), String::new());
+            }
+            app.prompt_fill = Some(PromptFillState {
+                title: detail.summary.title.clone(),
+                template: detail.body.clone(),
+                vars,
+                values,
+            });
+        }
+        app.trigger(&button, Panel::PromptFill);
+    }
+
+    if export_skill {
+        app.start_picker(Picker::ExportSkill(id), ctx);
     }
 
     if toggle_fav {
@@ -355,6 +404,70 @@ fn show_workflow_credentials(app: &mut App, ui: &mut egui::Ui) -> bool {
         return true;
     }
     false
+}
+
+fn show_skill_meta(app: &mut App, ui: &mut egui::Ui) {
+    let mut open_rel: Option<String> = None;
+    {
+        let Some(detail) = app.selected_detail.as_ref() else {
+            return;
+        };
+        let Some(skill) = detail.skill.as_ref() else {
+            return;
+        };
+        if skill.name.is_none() && skill.description.is_none() && skill.files.is_empty() {
+            return;
+        }
+        ui.separator();
+        if let Some(name) = &skill.name {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Навык:").small().weak());
+                ui.strong(name);
+            });
+        }
+        if let Some(desc) = &skill.description {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(desc)
+                        .small()
+                        .color(appearance::secondary_text(ui)),
+                )
+                .wrap(),
+            );
+        }
+        if !skill.files.is_empty() {
+            egui::CollapsingHeader::new(format!("Файлы навыка ({})", skill.files.len()))
+                .default_open(false)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .max_height(150.)
+                        .id_salt("skill-files")
+                        .show(ui, |ui| {
+                            for rel in &skill.files {
+                                if ui.link(rel).clicked() {
+                                    open_rel = Some(rel.clone());
+                                }
+                            }
+                        });
+                });
+        }
+    }
+    if let Some(rel) = open_rel {
+        let res = (|| -> Result<()> {
+            let root = &app.library.as_ref().unwrap().root;
+            let asset = app
+                .selected_detail
+                .as_ref()
+                .and_then(|d| d.summary.asset.as_deref())
+                .context("Папка навыка недоступна")?;
+            let skill_dir = asset_path(root, asset)?;
+            let target = skill_dir.join(&rel).canonicalize()?;
+            anyhow::ensure!(target.starts_with(&skill_dir), "Файл вне папки навыка");
+            desktop::open_path(target);
+            Ok(())
+        })();
+        app.report(res);
+    }
 }
 
 fn show_joplin_meta(app: &mut App, ui: &mut egui::Ui) {

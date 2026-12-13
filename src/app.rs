@@ -15,7 +15,7 @@ use anyhow::{ensure, Context, Result};
 use eframe::egui;
 use egui_commonmark::CommonMarkCache;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::Write,
     path::{Path, PathBuf},
@@ -142,6 +142,13 @@ pub struct QuickRefresh {
     pub section: i64,
 }
 
+pub struct PromptFillState {
+    pub title: String,
+    pub template: String,
+    pub vars: Vec<String>,
+    pub values: HashMap<String, String>,
+}
+
 pub struct App {
     pub appearance: Option<appearance::Appearance>,
     pub panel: Option<OpenPanel>,
@@ -176,8 +183,10 @@ pub struct App {
     pub secret_jobs: Vec<SecretTask>,
     pub secret_clipboard: Option<([u8; 32], bool, Instant)>,
     pub server: Option<ServerPanel>,
+    pub prompt_fill: Option<PromptFillState>,
     pub picker_job: Option<PickerJob>,
     pub import_job: Option<ImportJob>,
+    pub export_job: Option<mpsc::Receiver<Result<String>>>,
     pub status: String,
 }
 
@@ -217,8 +226,10 @@ impl Default for App {
             secret_jobs: Vec::new(),
             secret_clipboard: None,
             server: None,
+            prompt_fill: None,
             picker_job: None,
             import_job: None,
+            export_job: None,
             status: String::new(),
         }
     }
@@ -274,6 +285,8 @@ impl App {
         self.deleting.clear();
         self.draft = None;
         self.server = None;
+        self.prompt_fill = None;
+        self.export_job = None;
         self.secret_jobs.clear();
         self.secret = Zeroizing::new(String::new());
         self.query.clear();
@@ -740,6 +753,7 @@ impl App {
                 let res = match kind {
                     Picker::Library => self.apply_library_path(path),
                     Picker::File | Picker::Folder | Picker::Joplin => self.import(vec![path], ctx),
+                    Picker::ExportSkill(entry_id) => self.start_export_skill(entry_id, path, ctx),
                 };
                 self.report(res);
             }
@@ -877,6 +891,54 @@ impl App {
         }
     }
 
+    fn start_export_skill(
+        &mut self,
+        entry_id: i64,
+        target_parent: PathBuf,
+        ctx: &egui::Context,
+    ) -> Result<()> {
+        ensure!(self.export_job.is_none(), "Экспорт уже выполняется");
+        let lib = self.library.as_ref().context("Откройте библиотеку")?;
+        let parent = lib
+            .root
+            .parent()
+            .context("Папка библиотеки недоступна")?
+            .to_owned();
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = Library::open(&parent)
+                .and_then(|lib| lib.export_skill(entry_id, &target_parent))
+                .map(|dest| format!("Навык экспортирован: {}", dest.display()));
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+        self.export_job = Some(rx);
+        self.status = "Экспорт навыка…".into();
+        Ok(())
+    }
+
+    fn poll_export(&mut self) {
+        let Some(rx) = &self.export_job else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
+                self.export_job = None;
+                self.status = msg;
+            }
+            Ok(Err(err)) => {
+                self.export_job = None;
+                self.status = format!("{err:#}");
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.export_job = None;
+                self.status = "Экспорт прерван".into();
+            }
+        }
+    }
+
     fn poll_import(&mut self) {
         let Some(job) = &mut self.import_job else {
             return;
@@ -978,7 +1040,11 @@ impl App {
         self.poll_secret_clipboard(ctx);
         self.poll_server(ctx);
         self.poll_import();
+        self.poll_export();
         self.poll_draft_autosave(ctx);
+        if !self.panel.is_some_and(|p| p.kind == Panel::PromptFill) {
+            self.prompt_fill = None;
+        }
         if let Some(table) = &mut self.table {
             table.poll();
             let selected_asset = self
@@ -990,7 +1056,11 @@ impl App {
             }
         }
 
-        if self.import_job.is_some() || !self.secret_jobs.is_empty() || !self.status.is_empty() {
+        if self.import_job.is_some()
+            || self.export_job.is_some()
+            || !self.secret_jobs.is_empty()
+            || !self.status.is_empty()
+        {
             egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
                 if let Some(job) = &self.import_job {
                     ui.horizontal(|ui| {
@@ -1000,6 +1070,12 @@ impl App {
                             egui::ProgressBar::new(job.done as f32 / job.total.max(1) as f32)
                                 .desired_width(130.),
                         );
+                    });
+                }
+                if self.export_job.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Выполняется экспорт…");
                     });
                 }
                 if !self.secret_jobs.is_empty() {

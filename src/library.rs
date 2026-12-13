@@ -1,6 +1,6 @@
 use crate::model::{
     DraftRecord, EntryDetail, EntryKind, EntrySummary, JoplinAttachment, JoplinMeta, N8nProfile,
-    WorkflowCredential,
+    SkillMeta, WorkflowCredential,
 };
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -152,12 +152,80 @@ impl Library {
         } else {
             None
         };
+        let skill = if summary.kind == EntryKind::Skill {
+            summary
+                .asset
+                .as_deref()
+                .and_then(|rel| self.load_skill_meta(rel).ok())
+        } else {
+            None
+        };
         Ok(Some(EntryDetail {
             summary,
             body,
             workflow_creds,
             joplin,
+            skill,
         }))
+    }
+
+    fn load_skill_meta(&self, relative: &str) -> Result<SkillMeta> {
+        let dir = asset_path(&self.root, relative)?;
+        let skill_md = dir.join("SKILL.md");
+        let (name, description) = if skill_md.is_file() {
+            let mut raw = Vec::new();
+            fs::File::open(&skill_md)?
+                .take(PREVIEW_LIMIT as u64)
+                .read_to_end(&mut raw)?;
+            parse_skill_frontmatter(&String::from_utf8_lossy(&raw))
+        } else {
+            (None, None)
+        };
+        let mut files = Vec::new();
+        collect_skill_files(&dir, &dir, &mut files, 200);
+        files.sort();
+        Ok(SkillMeta {
+            name,
+            description,
+            files,
+        })
+    }
+
+    pub fn export_skill(&self, id: i64, target_parent: &Path) -> Result<PathBuf> {
+        ensure!(target_parent.is_dir(), "Выберите существующую папку");
+        let target_real = target_parent.canonicalize()?;
+        ensure!(
+            !target_real.starts_with(&self.root),
+            "Выберите папку вне библиотеки WorkStash"
+        );
+        let row: Option<(String, Option<String>)> = self
+            .db
+            .query_row("SELECT kind, asset FROM entries WHERE id = ?", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let Some((kind_str, Some(rel))) = row else {
+            bail!("Навык недоступен");
+        };
+        ensure!(
+            EntryKind::from_db_str(&kind_str) == EntryKind::Skill,
+            "Эта запись не является навыком"
+        );
+        let src_dir = asset_path(&self.root, &rel)?;
+        let folder_name = src_dir
+            .file_name()
+            .context("Не удалось определить имя папки навыка")?;
+        let dest = target_real.join(folder_name);
+        ensure!(
+            !dest.exists() && fs::symlink_metadata(&dest).is_err(),
+            "Папка «{}» уже существует в выбранном каталоге",
+            folder_name.to_string_lossy()
+        );
+        let mut total_bytes = 0u64;
+        let mut total_files = 0usize;
+        validate_source_tree(&src_dir, &mut total_bytes, &mut total_files)?;
+        copy_item(&src_dir, &dest)?;
+        Ok(dest)
     }
 
     pub fn full_entry_text(&self, id: i64) -> Result<Option<String>> {
@@ -1319,6 +1387,126 @@ fn copy_item(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
+fn parse_skill_frontmatter(text: &str) -> (Option<String>, Option<String>) {
+    let normalized = text.replace("\r\n", "\n");
+    let stripped = normalized.strip_prefix('\u{feff}').unwrap_or(&normalized);
+    let mut lines = stripped.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return (None, None);
+    }
+    let mut fm_lines = Vec::new();
+    let mut closed = false;
+    for line in lines {
+        if line.trim() == "---" || line.trim() == "..." {
+            closed = true;
+            break;
+        }
+        fm_lines.push(line);
+    }
+    if !closed {
+        return (None, None);
+    }
+    let mut name = None;
+    let mut description = None;
+    let mut idx = 0;
+    while idx < fm_lines.len() {
+        let line = fm_lines[idx];
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || line.starts_with(' ')
+            || line.starts_with('\t')
+        {
+            idx += 1;
+            continue;
+        }
+        if let Some((key, rest)) = trimmed.split_once(':') {
+            let key = key.trim();
+            let raw_val = rest.trim();
+            let value = if matches!(raw_val, ">" | "|" | ">-" | "|-") {
+                let mut block = Vec::new();
+                idx += 1;
+                while idx < fm_lines.len() {
+                    let next = fm_lines[idx];
+                    if next.starts_with(' ') || next.starts_with('\t') {
+                        block.push(next.trim());
+                        idx += 1;
+                    } else if next.trim().is_empty() {
+                        block.push("");
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let joined = if raw_val.starts_with('|') {
+                    block.join("\n")
+                } else {
+                    block
+                        .into_iter()
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                };
+                joined.trim().to_owned()
+            } else {
+                idx += 1;
+                unquote_yaml_scalar(raw_val)
+            };
+            if !value.is_empty() {
+                match key {
+                    "name" => name = Some(value),
+                    "description" => description = Some(value),
+                    _ => {}
+                }
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    (name, description)
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        raw[1..raw.len() - 1].trim().to_owned()
+    } else {
+        raw.trim().to_owned()
+    }
+}
+
+fn collect_skill_files(root: &Path, dir: &Path, out: &mut Vec<String>, limit: usize) {
+    if out.len() >= limit {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for child in entries.flatten() {
+        if out.len() >= limit {
+            break;
+        }
+        let path = child.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            collect_skill_files(root, &path, out, limit);
+        } else if meta.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                if let Some(s) = rel.to_str() {
+                    out.push(s.to_owned());
+                }
+            }
+        }
+    }
+}
+
 fn remove_owned_asset_dir(root: &Path, relative: &str) {
     let Ok(files_root) = root.join("files").canonicalize() else {
         return;
@@ -1590,6 +1778,42 @@ mod tests {
 
         let (_, other_lib_tok) = lib2.save_n8n_profile("Prod", "https://n8n.example")?;
         assert_ne!(tok1, other_lib_tok);
+        Ok(())
+    }
+
+    #[test]
+    fn skill_frontmatter_file_list_and_export_collision_check() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let skill_src = dir.path().join("rust-auditor");
+        fs::create_dir_all(skill_src.join("references"))?;
+        fs::write(
+            skill_src.join("SKILL.md"),
+            "---\nname: rust-auditor\ndescription: >\n  Audits Rust crates\n  for bugs and leaks.\n---\n# Guide\n",
+        )?;
+        fs::write(skill_src.join("references/checklist.md"), "item 1")?;
+
+        let mut lib = Library::open(dir.path())?;
+        lib.import(1, &skill_src)?;
+        let entry = lib
+            .entry_summaries()?
+            .into_iter()
+            .find(|e| e.kind == EntryKind::Skill)
+            .unwrap();
+        let detail = lib.entry_detail(entry.id)?.unwrap();
+        let meta = detail.skill.unwrap();
+        assert_eq!(meta.name.as_deref(), Some("rust-auditor"));
+        assert_eq!(
+            meta.description.as_deref(),
+            Some("Audits Rust crates for bugs and leaks.")
+        );
+        assert_eq!(meta.files, vec!["SKILL.md", "references/checklist.md"]);
+
+        let export_target = tempfile::tempdir()?;
+        let exported = lib.export_skill(entry.id, export_target.path())?;
+        assert!(exported.join("SKILL.md").is_file());
+        assert!(exported.join("references/checklist.md").is_file());
+        // Exporting again to the same folder must fail on name collision.
+        assert!(lib.export_skill(entry.id, export_target.path()).is_err());
         Ok(())
     }
 }

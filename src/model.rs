@@ -157,11 +157,19 @@ pub struct JoplinMeta {
 }
 
 #[derive(Clone, Debug)]
+pub struct SkillMeta {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub files: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
 pub struct EntryDetail {
     pub summary: EntrySummary,
     pub body: String,
     pub workflow_creds: Vec<WorkflowCredential>,
     pub joplin: Option<JoplinMeta>,
+    pub skill: Option<SkillMeta>,
 }
 
 #[derive(Clone, Debug)]

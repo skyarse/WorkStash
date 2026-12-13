@@ -15,6 +15,7 @@ pub enum Picker {
     Folder,
     Joplin,
     Library,
+    ExportSkill(i64),
 }
 
 /// Open a native XDG Desktop Portal file/folder dialog without blocking the UI thread.
@@ -32,6 +33,9 @@ pub fn choose_async(picker: Picker, ctx: egui::Context) -> mpsc::Receiver<Option
                 .set_title("Выберите архив Joplin (.jex)")
                 .add_filter("Архив Joplin", &["jex", "JEX"])
                 .pick_file(),
+            Picker::ExportSkill(_) => dialog
+                .set_title("Выберите папку для экспорта навыка")
+                .pick_folder(),
         };
         let _ = tx.send(chosen);
         ctx.request_repaint();

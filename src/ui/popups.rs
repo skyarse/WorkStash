@@ -5,6 +5,7 @@ use crate::{
     desktop::{self, Picker},
     model::EntryKind,
     panel::Panel,
+    prompt,
     ui::server,
 };
 use anyhow::{Context, Result};
@@ -217,6 +218,60 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     app.panel = None;
                 }
             });
+        }
+        Panel::PromptFill => {
+            if let Some(pf) = app.prompt_fill.as_mut() {
+                ui.heading(&pf.title);
+                ui.label(
+                    RichText::new(
+                        "Заполните переменные — исходный шаблон останется без изменений.",
+                    )
+                    .small()
+                    .weak(),
+                );
+                ui.add_space(4.);
+                for var in &pf.vars {
+                    ui.label(RichText::new(var).strong().small());
+                    let val = pf.values.entry(var.clone()).or_default();
+                    ui.add(
+                        egui::TextEdit::singleline(val)
+                            .desired_width(f32::INFINITY)
+                            .hint_text(format!("{{{{{var}}}}}")),
+                    );
+                }
+                let rendered = prompt::render_template(&pf.template, &pf.values);
+                ui.separator();
+                ui.label(RichText::new("Предпросмотр").small().weak());
+                egui::ScrollArea::vertical()
+                    .id_salt("prompt-fill-preview")
+                    .max_height(160.)
+                    .show(ui, |ui| {
+                        ui.add(egui::Label::new(&rendered).selectable(true).wrap());
+                    });
+                ui.add_space(6.);
+                let mut copied = false;
+                let mut close = false;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(appearance::primary_button(ui, "Скопировать результат"))
+                        .clicked()
+                    {
+                        ctx.copy_text(rendered.clone());
+                        copied = true;
+                        close = true;
+                    }
+                    if ui.button("Закрыть").clicked() {
+                        close = true;
+                    }
+                });
+                if copied {
+                    app.status = "Заполненный промпт скопирован".into();
+                }
+                if close {
+                    app.prompt_fill = None;
+                    app.panel = None;
+                }
+            }
         }
     });
 

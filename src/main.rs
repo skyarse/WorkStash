@@ -7,6 +7,7 @@ mod joplin;
 mod library;
 mod model;
 mod panel;
+mod prompt;
 mod remote;
 mod table;
 mod ui;
@@ -15,6 +16,10 @@ use app::App;
 use eframe::egui;
 
 fn main() -> eframe::Result {
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1180., 760.])

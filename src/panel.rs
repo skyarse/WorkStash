@@ -10,6 +10,7 @@ pub enum Panel {
     DeleteSection,
     Move,
     DeleteEntries,
+    PromptFill,
 }
 
 #[derive(Clone, Copy)]
@@ -53,6 +54,7 @@ impl OpenPanel {
     pub fn draw(&self, ctx: &egui::Context, body: impl FnOnce(&mut egui::Ui)) -> Rect {
         let screen = ctx.screen_rect();
         let width = (match self.kind {
+            Panel::PromptFill => 440.,
             Panel::Server => 400.,
             Panel::DeleteSection | Panel::DeleteEntries => 270.,
             _ => 215.0_f32,
