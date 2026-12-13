@@ -36,7 +36,6 @@ jobs:
             xvfb \
             xauth \
             x11-utils \
-            imagemagick \
             libgl1-mesa-dri \
             libegl1 \
             libgl1 \
@@ -45,7 +44,6 @@ jobs:
             libxcursor1 \
             libxi6 \
             libxrandr2 \
-            libxtst6 \
             xdg-utils
           rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
           rustup default 1.100.1
@@ -124,29 +122,6 @@ jobs:
             cat window.log
             exit 1
           '
-
-      - name: Capture missing docs screenshots
-        id: screenshots
-        if: github.ref != 'refs/heads/main'
-        run: |
-          if [ ! -f docs/screenshots/light.png ]; then
-            xvfb-run -a --server-args="-screen 0 1180x760x24 -nolisten tcp" \
-              python3 scripts/capture-screenshots.py dist/WorkStash-x86_64.AppImage dist-screenshots light
-            printf 'captured=true\n' >> "$GITHUB_OUTPUT"
-          fi
-          if [ ! -f docs/screenshots/dark.png ]; then
-            xvfb-run -a --server-args="-screen 0 1180x760x24 -nolisten tcp" \
-              python3 scripts/capture-screenshots.py dist/WorkStash-x86_64.AppImage dist-screenshots dark
-            printf 'captured=true\n' >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Upload captured screenshots
-        if: steps.screenshots.outputs.captured == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: WorkStash-screenshots
-          path: dist-screenshots/
-          if-no-files-found: error
 
       - name: Upload AppImage artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
