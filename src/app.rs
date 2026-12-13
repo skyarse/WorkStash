@@ -1,0 +1,1840 @@
+use crate::{
+    appearance,
+    catalog::{Catalog, Scope, Sort},
+    desktop::{self, Picker},
+    i18n::{self, Lang, LangPreference},
+    import::{self, ImportJob},
+    joplin,
+    library::{self, Library},
+    model::{EntryDetail, EntryKind, EntrySummary, N8nProfile},
+    panel::{OpenPanel, Panel},
+    remote::{self, Choice, Remote, Resource, Snapshot},
+    table::TableState,
+    ui,
+};
+use anyhow::{ensure, Context, Result};
+use eframe::egui;
+use egui_commonmark::CommonMarkCache;
+use std::{
+    collections::{BTreeSet, HashMap, HashSet},
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+const DRAFT_DEBOUNCE: Duration = Duration::from_millis(450);
+const SECRET_CLIPBOARD_TTL: Duration = Duration::from_secs(30);
+
+pub fn config_file() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|v| PathBuf::from(v).join(".config")))
+        .map(|p| p.join("workstash/library"))
+}
+
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("Не найдена папка настроек")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NavEntry {
+    pub id: i64,
+    pub scope: Scope,
+    pub kind_filter: Option<EntryKind>,
+}
+
+pub enum SecretTask {
+    SaveCredential(mpsc::Receiver<Result<()>>),
+    CopyCredential(mpsc::Receiver<Result<Zeroizing<String>>>),
+    SaveN8nProfile(mpsc::Receiver<Result<()>>),
+    LoadN8nProfile {
+        profile_id: i64,
+        rx: mpsc::Receiver<Result<Zeroizing<String>>>,
+    },
+    QuickRefresh {
+        refresh: QuickRefresh,
+        rx: mpsc::Receiver<Result<Zeroizing<String>>>,
+    },
+    BulkRefresh {
+        base: String,
+        targets: Vec<BulkTarget>,
+        rx: mpsc::Receiver<Result<Zeroizing<String>>>,
+    },
+    Delete(mpsc::Receiver<Result<()>>),
+}
+
+pub struct BulkTarget {
+    pub section: i64,
+    pub kind: Resource,
+    pub remote_id: String,
+    pub title: String,
+}
+
+pub enum BulkUpdate {
+    Item {
+        section: i64,
+        title: String,
+        result: Result<Snapshot>,
+    },
+    Finished,
+}
+
+pub struct BulkRefreshJob {
+    pub updates: mpsc::Receiver<BulkUpdate>,
+    pub done: usize,
+    pub total: usize,
+    pub updated: usize,
+    pub failed: usize,
+    pub errors: Vec<String>,
+}
+
+pub struct Draft {
+    pub id: Option<i64>,
+    pub section: i64,
+    pub kind: EntryKind,
+    pub title: String,
+    pub body: String,
+    pub tags: String,
+    pub restored: bool,
+    pub dirty_since: Option<Instant>,
+}
+
+pub enum ServerReply {
+    List(Vec<Choice>),
+    Downloaded(Snapshot),
+}
+
+pub struct ServerPanel {
+    pub active_profile_id: Option<i64>,
+    pub profile_name: String,
+    pub base: String,
+    pub key: Zeroizing<String>,
+    pub save_profile: bool,
+    pub kind: Resource,
+    pub destination: i64,
+    pub filter: String,
+    pub choices: Vec<Choice>,
+    pub job: Option<mpsc::Receiver<Result<ServerReply>>>,
+}
+
+impl Default for ServerPanel {
+    fn default() -> Self {
+        Self {
+            active_profile_id: None,
+            profile_name: String::new(),
+            base: String::new(),
+            key: Zeroizing::new(String::new()),
+            save_profile: true,
+            kind: Resource::Workflow,
+            destination: 1,
+            filter: String::new(),
+            choices: Vec::new(),
+            job: None,
+        }
+    }
+}
+
+impl ServerPanel {
+    pub fn start(&mut self, id: Option<String>, ctx: egui::Context) -> Result<()> {
+        let remote = Remote::new(&self.base, self.key.as_str().to_owned())?;
+        let kind = self.kind;
+        let (tx, rx) = mpsc::channel();
+        self.job = Some(rx);
+        thread::spawn(move || {
+            let result = match id {
+                Some(id) => remote.download(kind, &id).map(ServerReply::Downloaded),
+                None => remote.list(kind).map(ServerReply::List),
+            };
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+        Ok(())
+    }
+}
+
+pub struct PickerJob {
+    pub kind: Picker,
+    pub rx: mpsc::Receiver<Option<PathBuf>>,
+}
+
+pub struct QuickRefresh {
+    pub base: String,
+    pub kind: Resource,
+    pub remote_id: String,
+    pub section: i64,
+}
+
+pub struct PromptFillState {
+    pub title: String,
+    pub template: String,
+    pub vars: Vec<String>,
+    pub values: HashMap<String, String>,
+}
+
+pub struct App {
+    pub appearance: Option<appearance::Appearance>,
+    pub lang_pref: LangPreference,
+    pub panel: Option<OpenPanel>,
+    pub selecting: bool,
+    pub marked: BTreeSet<i64>,
+    pub moving: Vec<i64>,
+    pub deleting: Vec<i64>,
+    pub kind_filter: Option<EntryKind>,
+    pub tag_filter: Option<String>,
+    pub catalog_view: Catalog,
+    pub search_hits: Option<HashSet<i64>>,
+    pub sort: Sort,
+    pub focus_search: bool,
+    pub table: Option<TableState>,
+    pub library: Option<Library>,
+    pub entries: Vec<EntrySummary>,
+    pub sections: Vec<(i64, String)>,
+    pub tags: Vec<(String, usize)>,
+    pub n8n_profiles: Vec<N8nProfile>,
+    pub imported_sources: HashSet<String>,
+    pub scope: Scope,
+    pub selected: Option<i64>,
+    pub selected_detail: Option<EntryDetail>,
+    pub rendered_markdown: String,
+    pub preview_truncated: bool,
+    pub linked_workflows: Vec<(i64, i64, String)>,
+    pub nav_history: Vec<NavEntry>,
+    pub raw_text_view: bool,
+    pub markdown_cache: CommonMarkCache,
+    pub query: String,
+    pub section_name: String,
+    pub new_tag_input: String,
+    pub palette: Option<ui::palette::PaletteState>,
+    pub draft: Option<Draft>,
+    pub secret: Zeroizing<String>,
+    pub secret_jobs: Vec<SecretTask>,
+    pub secret_clipboard: Option<([u8; 32], bool, Instant)>,
+    pub server: Option<ServerPanel>,
+    pub prompt_fill: Option<PromptFillState>,
+    pub picker_job: Option<PickerJob>,
+    pub import_job: Option<ImportJob>,
+    pub export_job: Option<mpsc::Receiver<Result<String>>>,
+    pub bulk_refresh_job: Option<BulkRefreshJob>,
+    pub status: String,
+}
+
+impl Default for App {
+    fn default() -> Self {
+        Self {
+            appearance: None,
+            lang_pref: LangPreference::Ru,
+            panel: None,
+            selecting: false,
+            marked: BTreeSet::new(),
+            moving: Vec::new(),
+            deleting: Vec::new(),
+            kind_filter: None,
+            tag_filter: None,
+            catalog_view: Catalog::default(),
+            search_hits: None,
+            sort: Sort::default(),
+            focus_search: false,
+            table: None,
+            library: None,
+            entries: Vec::new(),
+            sections: Vec::new(),
+            tags: Vec::new(),
+            n8n_profiles: Vec::new(),
+            imported_sources: HashSet::new(),
+            scope: Scope::All,
+            selected: None,
+            selected_detail: None,
+            rendered_markdown: String::new(),
+            preview_truncated: false,
+            linked_workflows: Vec::new(),
+            nav_history: Vec::new(),
+            raw_text_view: false,
+            markdown_cache: CommonMarkCache::default(),
+            query: String::new(),
+            section_name: String::new(),
+            new_tag_input: String::new(),
+            palette: None,
+            draft: None,
+            secret: Zeroizing::new(String::new()),
+            secret_jobs: Vec::new(),
+            secret_clipboard: None,
+            server: None,
+            prompt_fill: None,
+            picker_job: None,
+            import_job: None,
+            export_job: None,
+            bulk_refresh_job: None,
+            status: String::new(),
+        }
+    }
+}
+
+impl App {
+    pub fn lang(&self) -> Lang {
+        self.lang_pref.resolve()
+    }
+
+    pub fn new(ctx: &egui::Context) -> Self {
+        let mut app = Self {
+            appearance: Some(appearance::Appearance::new(ctx)),
+            lang_pref: LangPreference::load_default(),
+            ..Self::default()
+        };
+        if let Some(path) = config_file().and_then(|p| fs::read_to_string(p).ok()) {
+            let parent = Path::new(path.trim());
+            if parent.join("WorkStash.library/catalog.sqlite3").is_file() {
+                if let Err(e) = app.load(parent) {
+                    app.status = format!("{e:#}");
+                }
+            }
+        }
+        app
+    }
+
+    pub fn load(&mut self, path: &Path) -> Result<()> {
+        self.flush_draft_now();
+        let lib = Library::open(path)?;
+        let entries = lib.entry_summaries()?;
+        let sections = lib.sections()?;
+        let tags = lib.all_tags()?;
+        let n8n_profiles = lib.n8n_profiles()?;
+        let imported_sources = lib.imported_sources()?;
+        if let Some(old_lib) = self.library.as_ref() {
+            joplin::cleanup_html_previews(&old_lib.root);
+        }
+        self.library = Some(lib);
+        self.entries = entries;
+        self.sections = sections;
+        self.tags = tags;
+        self.n8n_profiles = n8n_profiles;
+        self.imported_sources = imported_sources;
+        self.catalog_view.invalidate();
+        self.search_hits = None;
+        self.selected = None;
+        self.selected_detail = None;
+        self.rendered_markdown.clear();
+        self.preview_truncated = false;
+        self.linked_workflows.clear();
+        self.nav_history.clear();
+        self.scope = Scope::All;
+        self.kind_filter = None;
+        self.tag_filter = None;
+        self.new_tag_input.clear();
+        self.palette = None;
+        self.table = None;
+        self.panel = None;
+        self.selecting = false;
+        self.marked.clear();
+        self.moving.clear();
+        self.deleting.clear();
+        self.draft = None;
+        self.server = None;
+        self.prompt_fill = None;
+        self.export_job = None;
+        self.bulk_refresh_job = None;
+        self.secret_jobs.clear();
+        self.secret = Zeroizing::new(String::new());
+        self.query.clear();
+        self.status.clear();
+        Ok(())
+    }
+
+    pub fn start_picker(&mut self, picker: Picker, ctx: &egui::Context) {
+        if self.picker_job.is_some() {
+            return;
+        }
+        if picker == Picker::Library && self.import_job.is_some() {
+            self.status = "Дождитесь завершения импорта".into();
+            return;
+        }
+        let rx = desktop::choose_async(picker.clone(), ctx.clone());
+        self.picker_job = Some(PickerJob { kind: picker, rx });
+    }
+
+    fn apply_library_path(&mut self, path: PathBuf) -> Result<()> {
+        ensure!(self.import_job.is_none(), "Дождитесь завершения импорта");
+        let path = if path.file_name().is_some_and(|s| s == "WorkStash.library")
+            && path.join("catalog.sqlite3").is_file()
+        {
+            path.parent()
+                .context("Не найдена родительская папка")?
+                .to_owned()
+        } else {
+            path
+        };
+        self.load(&path)?;
+        if let Some(file) = config_file() {
+            write_atomic(&file, path.to_str().context("Путь не в UTF-8")?.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub fn reload(&mut self) -> Result<()> {
+        let lib = self.library.as_ref().context("Откройте библиотеку")?;
+        self.sections = lib.sections()?;
+        self.entries = lib.entry_summaries()?;
+        self.tags = lib.all_tags()?;
+        self.n8n_profiles = lib.n8n_profiles()?;
+        self.imported_sources = lib.imported_sources()?;
+        if let Some(active_tag) = &self.tag_filter {
+            if !self
+                .tags
+                .iter()
+                .any(|(t, _)| t.eq_ignore_ascii_case(active_tag))
+            {
+                self.tag_filter = None;
+            }
+        }
+        self.catalog_view.invalidate();
+        self.search_hits = None;
+        if let Some(id) = self.selected {
+            self.load_selected_detail(id);
+        }
+        Ok(())
+    }
+
+    pub fn report(&mut self, r: Result<()>) {
+        if let Err(e) = r {
+            self.status = format!("{e:#}");
+        }
+    }
+
+    pub fn import(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) -> Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        ensure!(self.import_job.is_none(), "Импорт уже идёт");
+        let lib = self.library.as_ref().context("Откройте библиотеку")?;
+        let parent = lib.root.parent().context("Папка библиотеки недоступна")?;
+        self.status.clear();
+        self.import_job = Some(ImportJob::start(
+            parent.to_owned(),
+            self.scope.section().unwrap_or(1),
+            paths,
+            ctx.clone(),
+        ));
+        Ok(())
+    }
+
+    pub fn switch_scope(&mut self, scope: Scope) {
+        self.flush_draft_now();
+        self.scope = scope;
+        self.selected = None;
+        self.selected_detail = None;
+        self.rendered_markdown.clear();
+        self.preview_truncated = false;
+        self.linked_workflows.clear();
+        self.nav_history.clear();
+        self.draft = None;
+        self.kind_filter = None;
+        self.tag_filter = None;
+        self.selecting = false;
+        self.marked.clear();
+        self.secret = Zeroizing::new(String::new());
+    }
+
+    pub fn select_entry(&mut self, id: i64, push_history: bool) {
+        self.flush_draft_now();
+        if push_history {
+            if let Some(prev) = self.selected {
+                if prev != id {
+                    self.nav_history.push(NavEntry {
+                        id: prev,
+                        scope: self.scope,
+                        kind_filter: self.kind_filter,
+                    });
+                }
+            }
+        } else {
+            self.nav_history.clear();
+        }
+        self.draft = None;
+        self.selected = Some(id);
+        self.secret = Zeroizing::new(String::new());
+        self.load_selected_detail(id);
+    }
+
+    pub fn navigate_to(&mut self, id: i64, scope: Scope, kind_filter: Option<EntryKind>) {
+        self.flush_draft_now();
+        if let Some(prev) = self.selected {
+            if prev != id {
+                self.nav_history.push(NavEntry {
+                    id: prev,
+                    scope: self.scope,
+                    kind_filter: self.kind_filter,
+                });
+            }
+        }
+        self.scope = scope;
+        self.kind_filter = kind_filter;
+        self.tag_filter = None;
+        self.query.clear();
+        self.selecting = false;
+        self.marked.clear();
+        self.draft = None;
+        self.selected = Some(id);
+        self.secret = Zeroizing::new(String::new());
+        self.load_selected_detail(id);
+    }
+
+    pub fn navigate_back(&mut self) {
+        self.flush_draft_now();
+        while let Some(prev) = self.nav_history.pop() {
+            if self.entries.iter().any(|e| e.id == prev.id) {
+                self.scope = prev.scope;
+                self.kind_filter = prev.kind_filter;
+                self.query.clear();
+                self.selecting = false;
+                self.marked.clear();
+                self.draft = None;
+                self.selected = Some(prev.id);
+                self.secret = Zeroizing::new(String::new());
+                self.load_selected_detail(prev.id);
+                return;
+            }
+        }
+        self.clear_selection();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.flush_draft_now();
+        self.draft = None;
+        self.selected = None;
+        self.selected_detail = None;
+        self.rendered_markdown.clear();
+        self.preview_truncated = false;
+        self.linked_workflows.clear();
+        self.nav_history.clear();
+        self.secret = Zeroizing::new(String::new());
+    }
+
+    pub fn load_selected_detail(&mut self, id: i64) {
+        let Some(lib) = self.library.as_ref() else {
+            return;
+        };
+        match lib.entry_detail(id) {
+            Ok(Some(detail)) => {
+                self.linked_workflows = if detail.summary.kind == EntryKind::Credential {
+                    lib.workflows_for_credential(&detail.summary.title)
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                self.rendered_markdown = if detail.summary.kind == EntryKind::Joplin {
+                    joplin::rewrite_links_for_markdown(&detail.body)
+                } else {
+                    String::new()
+                };
+                self.preview_truncated = lib.is_preview_truncated(&detail.summary);
+                self.selected_detail = Some(detail);
+            }
+            Ok(None) => {
+                self.selected = None;
+                self.selected_detail = None;
+                self.rendered_markdown.clear();
+                self.preview_truncated = false;
+                self.linked_workflows.clear();
+            }
+            Err(err) => {
+                self.status = format!("{err:#}");
+            }
+        }
+    }
+
+    pub fn entry_index(&self, id: i64) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.id == id)
+    }
+
+    pub fn toggle_favorite(&mut self, index: usize) {
+        let entry = &mut self.entries[index];
+        let id = entry.id;
+        let next = !entry.favorite;
+        let result = self.library.as_ref().unwrap().set_favorite(id, next);
+        match result {
+            Ok(()) => {
+                entry.favorite = next;
+                if let Some(detail) = &mut self.selected_detail {
+                    if detail.summary.id == id {
+                        detail.summary.favorite = next;
+                    }
+                }
+                self.catalog_view.invalidate();
+            }
+            Err(error) => self.status = format!("{error:#}"),
+        }
+    }
+
+    pub fn new_draft(&mut self, kind: EntryKind) {
+        self.flush_draft_now();
+        self.open_draft(Draft {
+            id: None,
+            section: self.scope.section().unwrap_or(1),
+            kind,
+            title: String::new(),
+            body: String::new(),
+            tags: String::new(),
+            restored: false,
+            dirty_since: None,
+        });
+    }
+
+    pub fn open_draft(&mut self, mut draft: Draft) {
+        let slot = library::draft_slot(draft.id, draft.kind);
+        match self.library.as_ref().unwrap().draft(&slot) {
+            Ok(Some(saved)) => {
+                draft.section = saved.section;
+                draft.kind = saved.kind;
+                draft.title = saved.title;
+                draft.body = saved.body;
+                draft.tags = saved.tags;
+                draft.restored = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.status = format!("{err:#}");
+                return;
+            }
+        }
+        self.draft = Some(draft);
+        self.panel = None;
+    }
+
+    pub fn flush_draft_now(&mut self) {
+        let Some(d) = self.draft.as_mut() else {
+            return;
+        };
+        if d.dirty_since.is_none() {
+            return;
+        }
+        let slot = library::draft_slot(d.id, d.kind);
+        if let Some(lib) = self.library.as_ref() {
+            match lib.keep_draft(&slot, d.section, d.kind, &d.title, &d.body, &d.tags) {
+                Ok(()) => d.dirty_since = None,
+                Err(err) => {
+                    self.status = format!("Не удалось сохранить черновик: {err:#}");
+                }
+            }
+        }
+    }
+
+    fn poll_draft_autosave(&mut self, ctx: &egui::Context) {
+        let Some(dirty_since) = self.draft.as_ref().and_then(|d| d.dirty_since) else {
+            return;
+        };
+        let elapsed = dirty_since.elapsed();
+        if elapsed >= DRAFT_DEBOUNCE {
+            self.flush_draft_now();
+        } else {
+            ctx.request_repaint_after(DRAFT_DEBOUNCE - elapsed);
+        }
+    }
+
+    pub fn trigger(&mut self, r: &egui::Response, kind: Panel) {
+        if let Some(panel) = &mut self.panel {
+            panel.track(r);
+        }
+        if r.clicked() {
+            let closing = self
+                .panel
+                .is_some_and(|p| p.kind == kind && p.anchored_at(r));
+            self.panel = if closing {
+                None
+            } else {
+                Some(OpenPanel::at(kind, r))
+            };
+        }
+    }
+
+    pub fn refresh_catalog(&mut self) {
+        if self.catalog_view.needs_search(&self.query) {
+            let trimmed = self.query.trim();
+            if trimmed.is_empty() {
+                self.search_hits = None;
+            } else if let Some(lib) = self.library.as_ref() {
+                match lib.search_ids(trimmed) {
+                    Ok(hits) => self.search_hits = Some(hits),
+                    Err(err) => {
+                        self.status = format!("Ошибка поиска: {err:#}");
+                        self.search_hits = Some(HashSet::new());
+                    }
+                }
+            }
+        }
+        if !self.catalog_view.refresh(
+            &self.entries,
+            self.scope,
+            self.sort,
+            &mut self.kind_filter,
+            self.tag_filter.as_deref(),
+            &self.query,
+            self.search_hits.as_ref(),
+        ) {
+            return;
+        }
+        if !self.marked.is_empty() {
+            let visible: BTreeSet<_> = self
+                .catalog_view
+                .rows
+                .iter()
+                .map(|&index| self.entries[index].id)
+                .collect();
+            self.marked.retain(|id| visible.contains(id));
+        }
+        if let Some(id) = self.selected {
+            if !self
+                .catalog_view
+                .rows
+                .iter()
+                .any(|&index| self.entries[index].id == id)
+            {
+                self.selected = None;
+                self.selected_detail = None;
+                self.rendered_markdown.clear();
+                self.preview_truncated = false;
+                self.linked_workflows.clear();
+                self.secret = Zeroizing::new(String::new());
+            }
+        }
+    }
+
+    pub fn has_credential_secret_job(&self) -> bool {
+        self.secret_jobs.iter().any(|t| {
+            matches!(
+                t,
+                SecretTask::SaveCredential(_) | SecretTask::CopyCredential(_)
+            )
+        })
+    }
+
+    pub fn has_pending_quick_refresh(&self) -> bool {
+        self.secret_jobs
+            .iter()
+            .any(|t| matches!(t, SecretTask::QuickRefresh { .. }))
+    }
+
+    pub fn delete_selected_entries(&mut self, ids: Vec<i64>, ctx: &egui::Context) {
+        if ids.is_empty() {
+            return;
+        }
+        let count = ids.len();
+        let result = self
+            .library
+            .as_mut()
+            .context("Откройте библиотеку")
+            .and_then(|lib| lib.delete_entries(&ids));
+        match result {
+            Ok(tokens) => {
+                if !tokens.is_empty() {
+                    self.secret_jobs
+                        .push(SecretTask::Delete(desktop::delete_secrets_async(
+                            tokens,
+                            ctx.clone(),
+                        )));
+                }
+                if self.selected.is_some_and(|id| ids.contains(&id)) {
+                    self.selected = None;
+                    self.selected_detail = None;
+                    self.rendered_markdown.clear();
+                    self.preview_truncated = false;
+                    self.linked_workflows.clear();
+                }
+                if self
+                    .draft
+                    .as_ref()
+                    .is_some_and(|d| d.id.is_some_and(|did| ids.contains(&did)))
+                {
+                    self.draft = None;
+                }
+                self.marked.retain(|id| !ids.contains(id));
+                self.deleting.clear();
+                self.selecting = false;
+                self.panel = None;
+                self.status = format!("Удалено записей: {count}");
+                let r = self.reload();
+                self.report(r);
+            }
+            Err(err) => self.status = format!("{err:#}"),
+        }
+    }
+
+    pub fn start_quick_n8n_refresh(
+        &mut self,
+        source: &str,
+        section: i64,
+        ctx: &egui::Context,
+    ) -> bool {
+        let Some((base, kind, remote_id)) = remote::parse_source_url(source) else {
+            self.status = "Не удалось распознать адрес сервера n8n".into();
+            return false;
+        };
+        let profile = self
+            .n8n_profiles
+            .iter()
+            .find(|p| {
+                remote::normalize_base_url(&p.base_url)
+                    .ok()
+                    .is_some_and(|norm| norm == base)
+            })
+            .cloned();
+        if let Some(profile) = profile {
+            if let Some(token) = profile.credential_token {
+                let refresh = QuickRefresh {
+                    base,
+                    kind,
+                    remote_id,
+                    section,
+                };
+                self.secret_jobs.push(SecretTask::QuickRefresh {
+                    refresh,
+                    rx: desktop::read_secret_async(token, ctx.clone()),
+                });
+                self.status = "Загрузка ключа из системного хранилища…".into();
+                return true;
+            }
+        }
+        // No saved profile with key: open n8n panel pre-filled with server URL.
+        let panel = self.server.get_or_insert_with(Default::default);
+        panel.active_profile_id = None;
+        panel.base = base;
+        panel.kind = kind;
+        panel.destination = section;
+        self.status = "Введите API key для обновления снапшота".into();
+        false
+    }
+
+    pub fn start_bulk_n8n_refresh(
+        &mut self,
+        base: &str,
+        key: Option<Zeroizing<String>>,
+        ctx: &egui::Context,
+    ) {
+        if self.bulk_refresh_job.is_some() {
+            self.status = "Массовое обновление уже выполняется".into();
+            return;
+        }
+        let Ok(norm_base) = remote::normalize_base_url(base) else {
+            self.status = "Некорректный адрес сервера n8n".into();
+            return;
+        };
+        let targets: Vec<BulkTarget> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let source = e.source.as_deref()?;
+                let (b, kind, remote_id) = remote::parse_source_url(source)?;
+                (b == norm_base).then(|| BulkTarget {
+                    section: e.section,
+                    kind,
+                    remote_id,
+                    title: e.title.clone(),
+                })
+            })
+            .collect();
+        if targets.is_empty() {
+            self.status = "Нет сохранённых записей для этого сервера n8n".into();
+            return;
+        }
+        if let Some(key) = key {
+            self.launch_bulk_refresh(norm_base, key, targets, ctx);
+            return;
+        }
+        let token = self
+            .n8n_profiles
+            .iter()
+            .find(|p| {
+                remote::normalize_base_url(&p.base_url)
+                    .ok()
+                    .is_some_and(|n| n == norm_base)
+            })
+            .and_then(|p| p.credential_token.clone());
+        if let Some(token) = token {
+            self.secret_jobs.push(SecretTask::BulkRefresh {
+                base: norm_base,
+                targets,
+                rx: desktop::read_secret_async(token, ctx.clone()),
+            });
+            self.status = "Загрузка ключа из системного хранилища…".into();
+        } else {
+            self.status = "Сохраните API key сервера для массового обновления".into();
+        }
+    }
+
+    fn launch_bulk_refresh(
+        &mut self,
+        base: String,
+        key: Zeroizing<String>,
+        targets: Vec<BulkTarget>,
+        ctx: &egui::Context,
+    ) {
+        let remote = match Remote::new(&base, key.as_str().to_owned()) {
+            Ok(r) => r,
+            Err(err) => {
+                self.status = format!("{err:#}");
+                return;
+            }
+        };
+        let total = targets.len();
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            for target in targets {
+                let res = remote.download(target.kind, &target.remote_id);
+                let _ = tx.send(BulkUpdate::Item {
+                    section: target.section,
+                    title: target.title,
+                    result: res,
+                });
+                ctx_clone.request_repaint();
+            }
+            let _ = tx.send(BulkUpdate::Finished);
+            ctx_clone.request_repaint();
+        });
+        self.bulk_refresh_job = Some(BulkRefreshJob {
+            updates: rx,
+            done: 0,
+            total,
+            updated: 0,
+            failed: 0,
+            errors: Vec::new(),
+        });
+        self.status.clear();
+    }
+
+    fn poll_picker(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.picker_job else {
+            return;
+        };
+        match job.rx.try_recv() {
+            Ok(Some(path)) => {
+                let kind = job.kind.clone();
+                self.picker_job = None;
+                let res = match kind {
+                    Picker::Library => self.apply_library_path(path),
+                    Picker::File | Picker::Folder | Picker::Joplin => self.import(vec![path], ctx),
+                    Picker::ExportSkill(entry_id) => self.start_export_skill(entry_id, path, ctx),
+                    Picker::BackupLibrary => self.start_backup_library(path, ctx),
+                    Picker::ExportEntry { id, .. } => self.start_export_entry(id, path, ctx),
+                };
+                self.report(res);
+            }
+            Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                self.picker_job = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn poll_secret(&mut self, ctx: &egui::Context) {
+        if self.secret_jobs.is_empty() {
+            return;
+        }
+        let mut remaining = Vec::with_capacity(self.secret_jobs.len());
+        let jobs = std::mem::take(&mut self.secret_jobs);
+        for task in jobs {
+            match task {
+                SecretTask::SaveCredential(rx) => match rx.try_recv() {
+                    Ok(Ok(())) => {
+                        self.secret = Zeroizing::new(String::new());
+                        self.status = "Секрет сохранён в системном хранилище".into();
+                    }
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::SaveCredential(rx));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Операция с системным хранилищем прервана".into();
+                    }
+                },
+                SecretTask::CopyCredential(rx) => match rx.try_recv() {
+                    Ok(Ok(value)) => {
+                        let (hash, used_wayland) = desktop::copy_secret(&value, ctx);
+                        self.secret_clipboard =
+                            Some((hash, used_wayland, Instant::now() + SECRET_CLIPBOARD_TTL));
+                        ctx.request_repaint_after(SECRET_CLIPBOARD_TTL);
+                        self.status = if used_wayland {
+                            "Секрет скопирован (скрыт от истории Klipper, очистка через 30 с)"
+                                .into()
+                        } else {
+                            "Секрет скопирован (автоочистка буфера через 30 с)".into()
+                        };
+                    }
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::CopyCredential(rx));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Операция с системным хранилищем прервана".into();
+                    }
+                },
+                SecretTask::SaveN8nProfile(rx) => match rx.try_recv() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::SaveN8nProfile(rx));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Не удалось сохранить ключ сервера n8n".into();
+                    }
+                },
+                SecretTask::LoadN8nProfile { profile_id, rx } => match rx.try_recv() {
+                    Ok(Ok(value)) => {
+                        if let Some(panel) = &mut self.server {
+                            if panel.active_profile_id == Some(profile_id) {
+                                panel.key = value;
+                                self.status = "API key загружен из системного хранилища".into();
+                            }
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if self
+                            .server
+                            .as_ref()
+                            .is_some_and(|p| p.active_profile_id == Some(profile_id))
+                        {
+                            self.status = format!("{err:#}");
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::LoadN8nProfile { profile_id, rx });
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Операция с системным хранилищем прервана".into();
+                    }
+                },
+                SecretTask::QuickRefresh { refresh, rx } => match rx.try_recv() {
+                    Ok(Ok(value)) => {
+                        let panel = self.server.get_or_insert_with(Default::default);
+                        panel.active_profile_id = None;
+                        panel.base = refresh.base;
+                        panel.key = value;
+                        panel.kind = refresh.kind;
+                        panel.destination = refresh.section;
+                        if let Err(err) = panel.start(Some(refresh.remote_id), ctx.clone()) {
+                            self.status = format!("{err:#}");
+                        } else {
+                            self.status = "Обновление снапшота из n8n…".into();
+                        }
+                    }
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::QuickRefresh { refresh, rx });
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Операция с системным хранилищем прервана".into();
+                    }
+                },
+                SecretTask::BulkRefresh { base, targets, rx } => match rx.try_recv() {
+                    Ok(Ok(value)) => self.launch_bulk_refresh(base, value, targets, ctx),
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::BulkRefresh { base, targets, rx });
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Операция с системным хранилищем прервана".into();
+                    }
+                },
+                SecretTask::Delete(rx) => match rx.try_recv() {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => self.status = format!("{err:#}"),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        remaining.push(SecretTask::Delete(rx));
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.status = "Не удалось удалить секрет из системного хранилища".into();
+                    }
+                },
+            }
+        }
+        self.secret_jobs = remaining;
+    }
+
+    fn poll_secret_clipboard(&mut self, ctx: &egui::Context) {
+        let Some((hash, used_wayland, deadline)) = self.secret_clipboard else {
+            return;
+        };
+        let now = Instant::now();
+        if now >= deadline {
+            desktop::clear_secret_clipboard(hash, used_wayland, ctx);
+            self.secret_clipboard = None;
+        } else {
+            ctx.request_repaint_after(deadline - now);
+        }
+    }
+
+    fn start_export_skill(
+        &mut self,
+        entry_id: i64,
+        target_parent: PathBuf,
+        ctx: &egui::Context,
+    ) -> Result<()> {
+        ensure!(self.export_job.is_none(), "Экспорт уже выполняется");
+        let lib = self.library.as_ref().context("Откройте библиотеку")?;
+        let parent = lib
+            .root
+            .parent()
+            .context("Папка библиотеки недоступна")?
+            .to_owned();
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = Library::open(&parent)
+                .and_then(|lib| lib.export_skill(entry_id, &target_parent))
+                .map(|dest| format!("Навык экспортирован: {}", dest.display()));
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+        self.export_job = Some(rx);
+        self.status = "Экспорт навыка…".into();
+        Ok(())
+    }
+
+    fn start_backup_library(&mut self, dest: PathBuf, ctx: &egui::Context) -> Result<()> {
+        ensure!(self.export_job.is_none(), "Операция уже выполняется");
+        let lib = self.library.as_ref().context("Откройте библиотеку")?;
+        let parent = lib
+            .root
+            .parent()
+            .context("Папка библиотеки недоступна")?
+            .to_owned();
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = Library::open(&parent)
+                .and_then(|lib| lib.backup_to_archive(&dest))
+                .map(|()| {
+                    format!(
+                        "Резервная копия создана: {} (секреты из keyring в архив не входят)",
+                        dest.display()
+                    )
+                });
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+        self.export_job = Some(rx);
+        self.status = "Создание резервной копии…".into();
+        Ok(())
+    }
+
+    fn start_export_entry(
+        &mut self,
+        entry_id: i64,
+        dest: PathBuf,
+        ctx: &egui::Context,
+    ) -> Result<()> {
+        ensure!(self.export_job.is_none(), "Операция уже выполняется");
+        let lib = self.library.as_ref().context("Откройте библиотеку")?;
+        let parent = lib
+            .root
+            .parent()
+            .context("Папка библиотеки недоступна")?
+            .to_owned();
+        let (tx, rx) = mpsc::channel();
+        let ctx_clone = ctx.clone();
+        thread::spawn(move || {
+            let res = Library::open(&parent)
+                .and_then(|lib| lib.export_entry_file(entry_id, &dest))
+                .map(|()| format!("Экспортировано: {}", dest.display()));
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+        self.export_job = Some(rx);
+        self.status = "Экспорт записи…".into();
+        Ok(())
+    }
+
+    fn poll_bulk_refresh(&mut self) {
+        let Some(mut job) = self.bulk_refresh_job.take() else {
+            return;
+        };
+        let mut finished = false;
+        let mut any_saved = false;
+        loop {
+            match job.updates.try_recv() {
+                Ok(BulkUpdate::Item {
+                    section,
+                    title,
+                    result,
+                }) => {
+                    job.done += 1;
+                    match result {
+                        Ok(s) => {
+                            if let Some(lib) = self.library.as_mut() {
+                                match lib.snapshot(
+                                    section,
+                                    s.kind.entry_kind(),
+                                    &s.source,
+                                    &s.title,
+                                    &s.value,
+                                ) {
+                                    Ok(_) => {
+                                        job.updated += 1;
+                                        any_saved = true;
+                                    }
+                                    Err(err) => {
+                                        job.failed += 1;
+                                        if job.errors.len() < 3 {
+                                            job.errors.push(format!("{title}: {err:#}"));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            job.failed += 1;
+                            if job.errors.len() < 3 {
+                                job.errors.push(format!("{title}: {err:#}"));
+                            }
+                        }
+                    }
+                }
+                Ok(BulkUpdate::Finished) => {
+                    finished = true;
+                    break;
+                }
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    finished = true;
+                    break;
+                }
+            }
+        }
+        if any_saved {
+            let r = self.reload();
+            self.report(r);
+        }
+        if finished {
+            let mut summary = format!("Обновлено из n8n: {}. Ошибок: {}.", job.updated, job.failed);
+            if !job.errors.is_empty() {
+                summary.push(' ');
+                summary.push_str(&job.errors.join("; "));
+            }
+            self.status = summary;
+        } else {
+            self.bulk_refresh_job = Some(job);
+        }
+    }
+
+    fn poll_export(&mut self) {
+        let Some(rx) = &self.export_job else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(msg)) => {
+                self.export_job = None;
+                self.status = msg;
+            }
+            Ok(Err(err)) => {
+                self.export_job = None;
+                self.status = format!("{err:#}");
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.export_job = None;
+                self.status = "Экспорт прерван".into();
+            }
+        }
+    }
+
+    fn poll_import(&mut self) {
+        let Some(job) = &mut self.import_job else {
+            return;
+        };
+        let result = loop {
+            match job.updates.try_recv() {
+                Ok(import::Update::Progress(done)) => job.done = done,
+                Ok(import::Update::Finished(result)) => break result,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    break Err(anyhow::anyhow!("Импорт прерван"));
+                }
+            }
+        };
+        self.import_job = None;
+        match result {
+            Ok(message) => self.status = message,
+            Err(error) => self.status = format!("{error:#}"),
+        }
+        let result = self.reload();
+        self.report(result);
+    }
+
+    fn poll_server(&mut self, ctx: &egui::Context) {
+        let Some(p) = self.server.as_mut() else {
+            return;
+        };
+        let mut received = None;
+        if let Some(rx) = &p.job {
+            match rx.try_recv() {
+                Ok(msg) => {
+                    received = Some(msg);
+                    p.job = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    p.job = None;
+                    self.status = "Загрузка прервана".into();
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        match received {
+            Some(Ok(ServerReply::List(rows))) => {
+                self.status = format!("Найдено: {}", rows.len());
+                p.choices = rows;
+                if p.save_profile {
+                    let base = p.base.clone();
+                    let name = p.profile_name.clone();
+                    let key = Zeroizing::new(p.key.trim().to_owned());
+                    if let Some(lib) = self.library.as_ref() {
+                        match lib.save_n8n_profile(&name, &base) {
+                            Ok((profile_id, token)) => {
+                                p.active_profile_id = Some(profile_id);
+                                self.n8n_profiles = lib.n8n_profiles().unwrap_or_default();
+                                if !key.is_empty() {
+                                    self.secret_jobs.push(SecretTask::SaveN8nProfile(
+                                        desktop::store_secret_async(token, key, ctx.clone()),
+                                    ));
+                                }
+                            }
+                            Err(err) => self.status = format!("{err:#}"),
+                        }
+                    }
+                }
+            }
+            Some(Ok(ServerReply::Downloaded(s))) => {
+                let dest = p.destination;
+                let res = self.library.as_mut().unwrap().snapshot(
+                    dest,
+                    s.kind.entry_kind(),
+                    &s.source,
+                    &s.title,
+                    &s.value,
+                );
+                match res {
+                    Ok((_, diff)) => {
+                        let r = self.reload();
+                        if r.is_ok() {
+                            self.status = match diff {
+                                Some(d) => format!("Обновлено: {} — {d}", s.title),
+                                None => format!("Сохранено: {}", s.title),
+                            };
+                        }
+                        self.report(r);
+                    }
+                    Err(e) => self.status = format!("{e:#}"),
+                }
+            }
+            Some(Err(e)) => self.status = format!("{e:#}"),
+            None => {}
+        }
+        if !self.panel.is_some_and(|p| p.kind == Panel::Server)
+            && self.server.as_ref().is_some_and(|s| s.job.is_none())
+            && !self.has_pending_quick_refresh()
+        {
+            self.server = None;
+        }
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context) {
+        if let Some(appearance) = &mut self.appearance {
+            appearance.apply(ctx);
+        }
+        if self.panel.is_some_and(|p| p.should_close(ctx)) {
+            self.panel = None;
+        }
+        self.poll_picker(ctx);
+        self.poll_secret(ctx);
+        self.poll_secret_clipboard(ctx);
+        self.poll_server(ctx);
+        self.poll_import();
+        self.poll_export();
+        self.poll_bulk_refresh();
+        self.poll_draft_autosave(ctx);
+        if !self.panel.is_some_and(|p| p.kind == Panel::PromptFill) {
+            self.prompt_fill = None;
+        }
+        if let Some(table) = &mut self.table {
+            table.poll();
+            let selected_asset = self
+                .selected_detail
+                .as_ref()
+                .and_then(|d| d.summary.asset.as_deref());
+            if selected_asset != Some(table.asset()) {
+                self.table = None;
+            }
+        }
+
+        let lang = self.lang();
+        if self.import_job.is_some()
+            || self.export_job.is_some()
+            || self.bulk_refresh_job.is_some()
+            || !self.secret_jobs.is_empty()
+            || !self.status.is_empty()
+        {
+            egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+                if let Some(job) = &self.import_job {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(i18n::tr_fmt(
+                            lang,
+                            "status.import_progress",
+                            &[
+                                ("done", &job.done.to_string()),
+                                ("total", &job.total.to_string()),
+                            ],
+                        ));
+                        ui.add(
+                            egui::ProgressBar::new(job.done as f32 / job.total.max(1) as f32)
+                                .desired_width(130.),
+                        );
+                    });
+                }
+                if let Some(job) = &self.bulk_refresh_job {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(i18n::tr_fmt(
+                            lang,
+                            "status.n8n_progress",
+                            &[
+                                ("done", &job.done.to_string()),
+                                ("total", &job.total.to_string()),
+                            ],
+                        ));
+                        ui.add(
+                            egui::ProgressBar::new(job.done as f32 / job.total.max(1) as f32)
+                                .desired_width(130.),
+                        );
+                    });
+                }
+                if self.export_job.is_some() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(i18n::tr(lang, "status.exporting"));
+                    });
+                }
+                if !self.secret_jobs.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(i18n::tr(lang, "status.secret_busy"));
+                    });
+                }
+                if !self.status.is_empty() {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .small_button("×")
+                            .on_hover_text(i18n::tr(lang, "status.close_tip"))
+                            .clicked()
+                        {
+                            self.status.clear();
+                        }
+                        ui.add(egui::Label::new(&self.status).truncate())
+                            .on_hover_text(&self.status);
+                    });
+                }
+            });
+        }
+
+        if self.library.is_none() {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.add_space((ui.available_height() * 0.25).min(178.));
+                    ui.label(egui::RichText::new("WorkStash").size(34.).strong());
+                    ui.add_space(16.);
+                    ui.label(i18n::tr(lang, "welcome.subtitle"));
+                    ui.add_space(8.);
+                    if ui
+                        .add(appearance::primary_button(
+                            ui,
+                            i18n::tr(lang, "welcome.choose_folder"),
+                        ))
+                        .clicked()
+                    {
+                        self.start_picker(Picker::Library, ctx);
+                    }
+                    let button = ui.button(i18n::tr(lang, "nav.settings"));
+                    self.trigger(&button, Panel::Settings);
+                });
+            });
+            ui::popups::show(self, ctx);
+            return;
+        }
+
+        let paths: Vec<_> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if !paths.is_empty() {
+            let r = self.import(paths, ctx);
+            self.report(r);
+        }
+
+        let wide = ctx.screen_rect().width() >= 920.;
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K)) {
+            if self.palette.is_some() {
+                self.palette = None;
+            } else {
+                self.panel = None;
+                self.palette = Some(ui::palette::PaletteState::open());
+            }
+        }
+        if self.panel.is_none()
+            && self.palette.is_none()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
+        {
+            self.focus_search = true;
+            if !wide {
+                self.clear_selection();
+            }
+        }
+
+        let sidebar_fill = ctx.style().visuals.window_fill;
+        let panel_fill = ctx.style().visuals.panel_fill;
+        egui::SidePanel::left("sections")
+            .default_width(210.)
+            .width_range(180.0..=270.)
+            .frame(
+                egui::Frame::new()
+                    .fill(sidebar_fill)
+                    .inner_margin(egui::Margin::symmetric(13, 16)),
+            )
+            .show(ctx, |ui| ui::sidebar::show(self, ui, ctx));
+
+        if wide {
+            let max_width = (ctx.available_rect().width() * 0.6).max(340.);
+            egui::SidePanel::right("details")
+                .default_width(430.)
+                .width_range(310.0..=max_width)
+                .frame(
+                    egui::Frame::new()
+                        .fill(sidebar_fill)
+                        .inner_margin(egui::Margin::symmetric(18, 17)),
+                )
+                .show(ctx, |ui| ui::details::show(self, ui, ctx));
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(panel_fill)
+                    .inner_margin(egui::Margin::symmetric(18, 16)),
+            )
+            .show(ctx, |ui| {
+                if !wide && (self.selected.is_some() || self.draft.is_some()) {
+                    if ui.button(i18n::tr(lang, "nav.back_to_list")).clicked() {
+                        self.clear_selection();
+                    }
+                    ui::details::show(self, ui, ctx);
+                } else {
+                    ui::catalog::show(self, ui);
+                }
+            });
+
+        ui::popups::show(self, ctx);
+        ui::palette::show(self, ctx);
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.show(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.flush_draft_now();
+        if let Some((hash, used_wayland, _)) = self.secret_clipboard.take() {
+            desktop::clear_secret_clipboard_on_exit(hash, used_wayland);
+        }
+        if let Some(lib) = self.library.as_ref() {
+            joplin::cleanup_html_previews(&lib.root);
+        }
+    }
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::*;
+
+    fn catalog_frame(
+        app: &mut App,
+        ctx: &egui::Context,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, egui::Pos2)> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1020., 680.),
+            )),
+            events,
+            ..Default::default()
+        };
+        ctx.run(input, |ctx| {
+            app.show(ctx);
+        })
+        .shapes
+        .into_iter()
+        .filter_map(|s| {
+            if let egui::Shape::Text(text) = s.shape {
+                Some((
+                    text.galley.job.text.clone(),
+                    text.visual_bounding_rect().center(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+    }
+
+    fn click(app: &mut App, ctx: &egui::Context, pos: egui::Pos2) {
+        for pressed in [true, false] {
+            catalog_frame(
+                app,
+                ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+            );
+        }
+        catalog_frame(app, ctx, vec![]);
+    }
+
+    #[test]
+    fn panels_follow_buttons_and_inline_editor_opens_from_add_menu() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ctx = egui::Context::default();
+        let mut app = App::default();
+        app.load(dir.path())?;
+        let labels = catalog_frame(&mut app, &ctx, vec![]);
+        let point = |name: &str| labels.iter().find(|(s, _)| s == name).unwrap().1;
+        let settings = point("Настройки…");
+        click(&mut app, &ctx, settings);
+        assert_eq!(app.panel.unwrap().kind, Panel::Settings);
+
+        click(&mut app, &ctx, point("+ Добавить"));
+        assert_eq!(app.panel.unwrap().kind, Panel::Add);
+        let menu = catalog_frame(&mut app, &ctx, vec![]);
+        let text = menu
+            .iter()
+            .find(|(s, _)| s == "Текстовая запись")
+            .unwrap()
+            .1;
+        click(&mut app, &ctx, text);
+        // Editor now opens inline in details pane rather than inside a narrow popup.
+        assert!(app.panel.is_none());
+        assert!(app.draft.is_some());
+
+        click(&mut app, &ctx, settings);
+        assert_eq!(app.panel.unwrap().kind, Panel::Settings);
+        catalog_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }],
+        );
+        assert!(app.panel.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn table_tab_filters_existing_workflow_and_search() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let section = lib.add_section("n8n")?;
+        lib.snapshot(
+            section,
+            EntryKind::Workflow,
+            "wf",
+            "Пример workflow",
+            &serde_json::json!({"nodes":[]}),
+        )?;
+        lib.snapshot(
+            section,
+            EntryKind::Table,
+            "tb",
+            "Пример таблицы",
+            &serde_json::json!({"rows":[]}),
+        )?;
+        drop(lib);
+
+        let mut app = App::default();
+        app.load(dir.path())?;
+        app.scope = Scope::Section(section);
+        app.query = "пример".into();
+        let ctx = egui::Context::default();
+        let labels = catalog_frame(&mut app, &ctx, vec![]);
+        assert!(labels.iter().any(|(s, _)| s == "Пример workflow"));
+        let pos = labels.iter().find(|(s, _)| s == "Таблицы").unwrap().1;
+        click(&mut app, &ctx, pos);
+        let labels = catalog_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.kind_filter, Some(EntryKind::Table));
+        assert!(labels.iter().any(|(s, _)| s == "Пример таблицы"));
+        assert!(!labels.iter().any(|(s, _)| s == "Пример workflow"));
+        Ok(())
+    }
+
+    #[test]
+    fn material_can_be_favorited_and_unfavorited_from_details() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut library = Library::open(dir.path())?;
+        let id = library.save_text(None, 1, EntryKind::Note, "Рабочая запись", "Текст", &[])?;
+        drop(library);
+        let mut app = App::default();
+        app.load(dir.path())?;
+        let ctx = egui::Context::default();
+        appearance::configure(&ctx);
+        let point = |app: &mut App, label| {
+            catalog_frame(app, &ctx, vec![])
+                .into_iter()
+                .find(|(text, _)| text == label)
+                .unwrap()
+                .1
+        };
+
+        let row = point(&mut app, "Рабочая запись");
+        click(&mut app, &ctx, row);
+        assert_eq!(app.selected, Some(id));
+        let favorite = point(&mut app, "В избранное");
+        click(&mut app, &ctx, favorite);
+        assert!(app.entries[0].favorite);
+
+        let favorites = point(&mut app, "Избранное");
+        click(&mut app, &ctx, favorites);
+        assert_eq!(app.scope, Scope::Favorites);
+        let row = point(&mut app, "Рабочая запись");
+        click(&mut app, &ctx, row);
+        let remove = point(&mut app, "Убрать из избранного");
+        click(&mut app, &ctx, remove);
+        assert!(app.catalog_view.rows.is_empty());
+        assert!(app.selected.is_none());
+        assert!(!app.entries[0].favorite);
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_restores_scope_clears_secret_and_skips_deleted_entries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let sec_a = lib.add_section("A")?;
+        let sec_b = lib.add_section("B")?;
+        let e1 = lib.save_text(None, sec_a, EntryKind::Note, "Первая", "текст", &[])?;
+        let e2 = lib.save_text(
+            None,
+            sec_b,
+            EntryKind::Credential,
+            "Доступ",
+            "описание",
+            &[],
+        )?;
+        let e3 = lib.save_text(None, sec_b, EntryKind::Note, "Третья", "текст", &[])?;
+        drop(lib);
+
+        let mut app = App::default();
+        app.load(dir.path())?;
+        app.scope = Scope::Section(sec_a);
+        app.kind_filter = Some(EntryKind::Note);
+        app.query = "фильтр".into();
+        app.select_entry(e1, false);
+        app.navigate_to(e2, Scope::Section(sec_b), Some(EntryKind::Credential));
+        assert!(app.query.is_empty());
+        assert_eq!(app.selected, Some(e2));
+        app.secret = Zeroizing::new("partial-pass".into());
+
+        app.navigate_to(e3, Scope::All, None);
+        assert!(app.secret.is_empty());
+        // Delete e2 so navigating back skips it and lands on e1 with original scope & kind_filter.
+        app.library.as_mut().unwrap().delete_entries(&[e2])?;
+        app.reload()?;
+        app.navigate_back();
+        assert_eq!(app.selected, Some(e1));
+        assert_eq!(app.scope, Scope::Section(sec_a));
+        assert_eq!(app.kind_filter, Some(EntryKind::Note));
+        Ok(())
+    }
+
+    #[test]
+    fn command_palette_opens_with_ctrl_k_and_navigates_across_sections() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let sec = lib.add_section("Секретный")?;
+        let target = lib.save_text(
+            None,
+            sec,
+            EntryKind::Prompt,
+            "УникальныйПромпт",
+            "Содержимое",
+            &["быстрый".into()],
+        )?;
+        drop(lib);
+
+        let mut app = App::default();
+        app.load(dir.path())?;
+        let ctx = egui::Context::default();
+        catalog_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::K,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+        );
+        assert!(app.palette.is_some());
+        app.palette.as_mut().unwrap().query = "быстрый".into();
+        catalog_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.palette.as_ref().unwrap().results.len(), 1);
+        catalog_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.palette.is_none());
+        assert_eq!(app.selected, Some(target));
+        Ok(())
+    }
+
+    #[test]
+    fn switching_language_updates_ui_labels_live() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut app = App::default();
+        app.load(dir.path())?;
+        let ctx = egui::Context::default();
+        let ru_labels = catalog_frame(&mut app, &ctx, vec![]);
+        assert!(ru_labels.iter().any(|(s, _)| s == "+ Добавить"));
+        app.lang_pref = LangPreference::En;
+        let en_labels = catalog_frame(&mut app, &ctx, vec![]);
+        assert!(en_labels.iter().any(|(s, _)| s == "+ Add"));
+        assert!(en_labels.iter().any(|(s, _)| s == "All materials"));
+        Ok(())
+    }
+}
