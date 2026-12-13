@@ -73,6 +73,7 @@ pub struct Draft {
     pub kind: EntryKind,
     pub title: String,
     pub body: String,
+    pub tags: String,
     pub restored: bool,
     pub dirty_since: Option<Instant>,
 }
@@ -157,6 +158,7 @@ pub struct App {
     pub moving: Vec<i64>,
     pub deleting: Vec<i64>,
     pub kind_filter: Option<EntryKind>,
+    pub tag_filter: Option<String>,
     pub catalog_view: Catalog,
     pub search_hits: Option<HashSet<i64>>,
     pub sort: Sort,
@@ -165,6 +167,7 @@ pub struct App {
     pub library: Option<Library>,
     pub entries: Vec<EntrySummary>,
     pub sections: Vec<(i64, String)>,
+    pub tags: Vec<(String, usize)>,
     pub n8n_profiles: Vec<N8nProfile>,
     pub imported_sources: HashSet<String>,
     pub scope: Scope,
@@ -178,6 +181,8 @@ pub struct App {
     pub markdown_cache: CommonMarkCache,
     pub query: String,
     pub section_name: String,
+    pub new_tag_input: String,
+    pub palette: Option<ui::palette::PaletteState>,
     pub draft: Option<Draft>,
     pub secret: Zeroizing<String>,
     pub secret_jobs: Vec<SecretTask>,
@@ -200,6 +205,7 @@ impl Default for App {
             moving: Vec::new(),
             deleting: Vec::new(),
             kind_filter: None,
+            tag_filter: None,
             catalog_view: Catalog::default(),
             search_hits: None,
             sort: Sort::default(),
@@ -208,6 +214,7 @@ impl Default for App {
             library: None,
             entries: Vec::new(),
             sections: Vec::new(),
+            tags: Vec::new(),
             n8n_profiles: Vec::new(),
             imported_sources: HashSet::new(),
             scope: Scope::All,
@@ -221,6 +228,8 @@ impl Default for App {
             markdown_cache: CommonMarkCache::default(),
             query: String::new(),
             section_name: String::new(),
+            new_tag_input: String::new(),
+            palette: None,
             draft: None,
             secret: Zeroizing::new(String::new()),
             secret_jobs: Vec::new(),
@@ -257,6 +266,7 @@ impl App {
         let lib = Library::open(path)?;
         let entries = lib.entry_summaries()?;
         let sections = lib.sections()?;
+        let tags = lib.all_tags()?;
         let n8n_profiles = lib.n8n_profiles()?;
         let imported_sources = lib.imported_sources()?;
         if let Some(old_lib) = self.library.as_ref() {
@@ -265,6 +275,7 @@ impl App {
         self.library = Some(lib);
         self.entries = entries;
         self.sections = sections;
+        self.tags = tags;
         self.n8n_profiles = n8n_profiles;
         self.imported_sources = imported_sources;
         self.catalog_view.invalidate();
@@ -277,6 +288,9 @@ impl App {
         self.nav_history.clear();
         self.scope = Scope::All;
         self.kind_filter = None;
+        self.tag_filter = None;
+        self.new_tag_input.clear();
+        self.palette = None;
         self.table = None;
         self.panel = None;
         self.selecting = false;
@@ -328,8 +342,18 @@ impl App {
         let lib = self.library.as_ref().context("Откройте библиотеку")?;
         self.sections = lib.sections()?;
         self.entries = lib.entry_summaries()?;
+        self.tags = lib.all_tags()?;
         self.n8n_profiles = lib.n8n_profiles()?;
         self.imported_sources = lib.imported_sources()?;
+        if let Some(active_tag) = &self.tag_filter {
+            if !self
+                .tags
+                .iter()
+                .any(|(t, _)| t.eq_ignore_ascii_case(active_tag))
+            {
+                self.tag_filter = None;
+            }
+        }
         self.catalog_view.invalidate();
         self.search_hits = None;
         if let Some(id) = self.selected {
@@ -372,6 +396,7 @@ impl App {
         self.nav_history.clear();
         self.draft = None;
         self.kind_filter = None;
+        self.tag_filter = None;
         self.selecting = false;
         self.marked.clear();
         self.secret = Zeroizing::new(String::new());
@@ -411,6 +436,7 @@ impl App {
         }
         self.scope = scope;
         self.kind_filter = kind_filter;
+        self.tag_filter = None;
         self.query.clear();
         self.selecting = false;
         self.marked.clear();
@@ -515,6 +541,7 @@ impl App {
             kind,
             title: String::new(),
             body: String::new(),
+            tags: String::new(),
             restored: false,
             dirty_since: None,
         });
@@ -528,6 +555,7 @@ impl App {
                 draft.kind = saved.kind;
                 draft.title = saved.title;
                 draft.body = saved.body;
+                draft.tags = saved.tags;
                 draft.restored = true;
             }
             Ok(None) => {}
@@ -549,7 +577,7 @@ impl App {
         }
         let slot = library::draft_slot(d.id, d.kind);
         if let Some(lib) = self.library.as_ref() {
-            match lib.keep_draft(&slot, d.section, d.kind, &d.title, &d.body) {
+            match lib.keep_draft(&slot, d.section, d.kind, &d.title, &d.body, &d.tags) {
                 Ok(()) => d.dirty_since = None,
                 Err(err) => {
                     self.status = format!("Не удалось сохранить черновик: {err:#}");
@@ -606,6 +634,7 @@ impl App {
             self.scope,
             self.sort,
             &mut self.kind_filter,
+            self.tag_filter.as_deref(),
             &self.query,
             self.search_hits.as_ref(),
         ) {
@@ -1135,7 +1164,16 @@ impl App {
         }
 
         let wide = ctx.screen_rect().width() >= 920.;
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K)) {
+            if self.palette.is_some() {
+                self.palette = None;
+            } else {
+                self.panel = None;
+                self.palette = Some(ui::palette::PaletteState::open());
+            }
+        }
         if self.panel.is_none()
+            && self.palette.is_none()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
         {
             self.focus_search = true;
@@ -1187,6 +1225,7 @@ impl App {
             });
 
         ui::popups::show(self, ctx);
+        ui::palette::show(self, ctx);
     }
 }
 
@@ -1343,7 +1382,7 @@ mod ui_tests {
     fn material_can_be_favorited_and_unfavorited_from_details() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut library = Library::open(dir.path())?;
-        let id = library.save_text(None, 1, EntryKind::Note, "Рабочая запись", "Текст")?;
+        let id = library.save_text(None, 1, EntryKind::Note, "Рабочая запись", "Текст", &[])?;
         drop(library);
         let mut app = App::default();
         app.load(dir.path())?;
@@ -1383,9 +1422,16 @@ mod ui_tests {
         let mut lib = Library::open(dir.path())?;
         let sec_a = lib.add_section("A")?;
         let sec_b = lib.add_section("B")?;
-        let e1 = lib.save_text(None, sec_a, EntryKind::Note, "Первая", "текст")?;
-        let e2 = lib.save_text(None, sec_b, EntryKind::Credential, "Доступ", "описание")?;
-        let e3 = lib.save_text(None, sec_b, EntryKind::Note, "Третья", "текст")?;
+        let e1 = lib.save_text(None, sec_a, EntryKind::Note, "Первая", "текст", &[])?;
+        let e2 = lib.save_text(
+            None,
+            sec_b,
+            EntryKind::Credential,
+            "Доступ",
+            "описание",
+            &[],
+        )?;
+        let e3 = lib.save_text(None, sec_b, EntryKind::Note, "Третья", "текст", &[])?;
         drop(lib);
 
         let mut app = App::default();
@@ -1408,6 +1454,55 @@ mod ui_tests {
         assert_eq!(app.selected, Some(e1));
         assert_eq!(app.scope, Scope::Section(sec_a));
         assert_eq!(app.kind_filter, Some(EntryKind::Note));
+        Ok(())
+    }
+
+    #[test]
+    fn command_palette_opens_with_ctrl_k_and_navigates_across_sections() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let sec = lib.add_section("Секретный")?;
+        let target = lib.save_text(
+            None,
+            sec,
+            EntryKind::Prompt,
+            "УникальныйПромпт",
+            "Содержимое",
+            &["быстрый".into()],
+        )?;
+        drop(lib);
+
+        let mut app = App::default();
+        app.load(dir.path())?;
+        let ctx = egui::Context::default();
+        catalog_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::K,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+        );
+        assert!(app.palette.is_some());
+        app.palette.as_mut().unwrap().query = "быстрый".into();
+        catalog_frame(&mut app, &ctx, vec![]);
+        assert_eq!(app.palette.as_ref().unwrap().results.len(), 1);
+        catalog_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert!(app.palette.is_none());
+        assert_eq!(app.selected, Some(target));
         Ok(())
     }
 }

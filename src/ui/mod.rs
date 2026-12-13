@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod details;
 pub mod editor;
+pub mod palette;
 pub mod popups;
 pub mod server;
 pub mod sidebar;

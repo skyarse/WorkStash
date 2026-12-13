@@ -53,6 +53,7 @@ pub struct Catalog {
     scope: Scope,
     sort: Sort,
     kind: Option<EntryKind>,
+    tag: Option<String>,
     query: String,
     valid: bool,
     pub kinds: Vec<EntryKind>,
@@ -68,29 +69,37 @@ impl Catalog {
         !self.valid || self.query != query.trim()
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn refresh(
         &mut self,
         entries: &[EntrySummary],
         scope: Scope,
         sort: Sort,
         kind: &mut Option<EntryKind>,
+        tag_filter: Option<&str>,
         query: &str,
         search_hits: Option<&HashSet<i64>>,
     ) -> bool {
         let query = query.trim();
+        let tag_filter = tag_filter.map(str::trim).filter(|s| !s.is_empty());
         if self.valid
             && self.scope == scope
             && self.sort == sort
             && self.kind == *kind
+            && self.tag.as_deref() == tag_filter
             && self.query == query
         {
             return false;
         }
 
-        if !self.valid || self.scope != scope {
+        if !self.valid || self.scope != scope || self.tag.as_deref() != tag_filter {
             let kinds: BTreeSet<EntryKind> = entries
                 .iter()
-                .filter(|entry| scope.includes(entry))
+                .filter(|entry| {
+                    scope.includes(entry)
+                        && tag_filter
+                            .is_none_or(|t| entry.tags.iter().any(|et| et.eq_ignore_ascii_case(t)))
+                })
                 .map(|entry| entry.kind)
                 .collect();
             self.kinds = kinds.into_iter().collect();
@@ -106,6 +115,8 @@ impl Catalog {
                 .enumerate()
                 .filter(|(_, entry)| {
                     scope.includes(entry)
+                        && tag_filter
+                            .is_none_or(|t| entry.tags.iter().any(|et| et.eq_ignore_ascii_case(t)))
                         && kind.is_none_or(|k| k == entry.kind)
                         && (query.is_empty()
                             || search_hits.is_some_and(|hits| hits.contains(&entry.id)))
@@ -138,6 +149,7 @@ impl Catalog {
         self.scope = scope;
         self.sort = sort;
         self.kind = *kind;
+        self.tag = tag_filter.map(str::to_owned);
         self.query.clear();
         self.query.push_str(query);
         self.valid = true;
@@ -156,9 +168,9 @@ mod tests {
         let folder = tempfile::tempdir()?;
         let mut library = Library::open(folder.path())?;
         let section = library.add_section("Материалы")?;
-        let one = library.save_text(None, section, EntryKind::Note, "Абрикос", "Пример")?;
-        let two = library.save_text(None, 1, EntryKind::Prompt, "Яблоко", "пример")?;
-        library.save_text(None, 1, EntryKind::Note, "Ананас", "Другое")?;
+        let one = library.save_text(None, section, EntryKind::Note, "Абрикос", "Пример", &[])?;
+        let two = library.save_text(None, 1, EntryKind::Prompt, "Яблоко", "пример", &[])?;
+        library.save_text(None, 1, EntryKind::Note, "Ананас", "Другое", &[])?;
         library.set_favorite(one, true)?;
         library.set_favorite(two, true)?;
 
@@ -171,6 +183,7 @@ mod tests {
             Scope::Favorites,
             Sort::Title,
             &mut kind,
+            None,
             "ПРИМЕР",
             Some(&hits)
         ));
@@ -187,6 +200,7 @@ mod tests {
             Scope::Favorites,
             Sort::Title,
             &mut kind,
+            None,
             " ПРИМЕР ",
             Some(&hits)
         ));
@@ -196,6 +210,7 @@ mod tests {
             Scope::Favorites,
             Sort::Title,
             &mut kind,
+            None,
             "ПРИМЕР",
             Some(&hits)
         ));
@@ -206,6 +221,7 @@ mod tests {
             Scope::Section(section),
             Sort::Title,
             &mut kind,
+            None,
             "ПРИМЕР",
             Some(&hits)
         ));

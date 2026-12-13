@@ -6,7 +6,7 @@ use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::Value;
 use std::{
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::Read,
     os::unix::fs::DirBuilderExt,
@@ -14,7 +14,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA_VERSION: i32 = 2;
+const SCHEMA_VERSION: i32 = 3;
 pub const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_IMPORT_FILES: usize = 10_000;
 pub const PREVIEW_LIMIT: usize = 64 * 1024;
@@ -102,6 +102,17 @@ impl Library {
     }
 
     pub fn entry_summaries(&self) -> Result<Vec<EntrySummary>> {
+        let mut tags_by_entry: HashMap<i64, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = self
+                .db
+                .prepare("SELECT entry_id, tag FROM entry_tags ORDER BY tag")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+            for row in rows {
+                let (entry_id, tag) = row?;
+                tags_by_entry.entry(entry_id).or_default().push(tag);
+            }
+        }
         let mut stmt = self.db.prepare(
             "SELECT e.id, e.section, e.kind, e.title, e.asset, e.source, e.token,
                     f.entry IS NOT NULL, e.created_at, e.updated_at
@@ -110,7 +121,45 @@ impl Library {
              ORDER BY e.updated_at DESC, e.id DESC",
         )?;
         let rows = stmt.query_map([], row_to_summary)?;
+        let mut out = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        for entry in &mut out {
+            if let Some(tags) = tags_by_entry.remove(&entry.id) {
+                entry.tags = tags;
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn all_tags(&self) -> Result<Vec<(String, usize)>> {
+        let mut stmt = self.db.prepare(
+            "SELECT tag, COUNT(*) AS cnt
+             FROM entry_tags
+             GROUP BY tag
+             ORDER BY cnt DESC, tag ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as usize))
+        })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn set_entry_tags(&mut self, entry_id: i64, tags: &[String]) -> Result<()> {
+        let clean = normalize_tags(tags);
+        let tx = self.db.transaction()?;
+        let row: Option<(String, String)> = tx
+            .query_row(
+                "SELECT title, body FROM entries WHERE id = ?",
+                [entry_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((title, body)) = row else {
+            bail!("Запись недоступна");
+        };
+        replace_entry_tags_tx(&tx, entry_id, &clean)?;
+        upsert_fts_row(&tx, entry_id, &title, &body, &clean)?;
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn entry_detail(&self, id: i64) -> Result<Option<EntryDetail>> {
@@ -126,9 +175,10 @@ impl Library {
                 |r| Ok((row_to_summary(r)?, r.get::<_, String>(10)?)),
             )
             .optional()?;
-        let Some((summary, body)) = row else {
+        let Some((mut summary, body)) = row else {
             return Ok(None);
         };
+        summary.tags = load_entry_tags(&self.db, id)?;
         let workflow_creds = if summary.kind == EntryKind::Workflow {
             let mut stmt = self.db.prepare(
                 "SELECT cred_name, cred_type, cred_id
@@ -386,18 +436,12 @@ impl Library {
         let row = self
             .db
             .query_row(
-                "SELECT batch, item, props FROM joplin_items WHERE entry_id = ?",
+                "SELECT batch, props FROM joplin_items WHERE entry_id = ?",
                 [entry_id],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                },
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?;
-        let Some((batch, item_id, raw_props)) = row else {
+        let Some((batch, raw_props)) = row else {
             return Ok(None);
         };
         let parsed: serde_json::Map<String, Value> =
@@ -417,7 +461,6 @@ impl Library {
         let is_html = str_prop("markup_language") == "2";
         let is_encrypted = str_prop("is_locked") == "1" || str_prop("encryption_applied") == "1";
 
-        let tags = load_joplin_tags(&self.db, &batch, &item_id)?;
         let mut props: Vec<(String, String)> = parsed
             .iter()
             .filter_map(|(k, v)| {
@@ -462,7 +505,6 @@ impl Library {
 
         Ok(Some(JoplinMeta {
             batch,
-            tags,
             is_todo,
             todo_completed,
             is_html,
@@ -517,7 +559,7 @@ impl Library {
         Ok(self
             .db
             .query_row(
-                "SELECT section, kind, title, body FROM drafts WHERE slot = ?",
+                "SELECT section, kind, title, body, tags FROM drafts WHERE slot = ?",
                 [slot],
                 |r| {
                     Ok(DraftRecord {
@@ -525,6 +567,7 @@ impl Library {
                         kind: EntryKind::from_db_str(&r.get::<_, String>(1)?),
                         title: r.get(2)?,
                         body: r.get(3)?,
+                        tags: r.get(4)?,
                     })
                 },
             )
@@ -538,10 +581,12 @@ impl Library {
         kind: EntryKind,
         title: &str,
         body: &str,
+        tags: &str,
     ) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO drafts(slot, section, kind, title, body) VALUES(?, ?, ?, ?, ?)",
-            params![slot, section, kind.as_db_str(), title, body],
+            "INSERT OR REPLACE INTO drafts(slot, section, kind, title, body, tags)
+             VALUES(?, ?, ?, ?, ?, ?)",
+            params![slot, section, kind.as_db_str(), title, body, tags],
         )?;
         Ok(())
     }
@@ -559,10 +604,12 @@ impl Library {
         kind: EntryKind,
         title: &str,
         body: &str,
+        tags: &[String],
     ) -> Result<i64> {
         let title = title.trim();
         ensure!(!title.is_empty(), "Введите название");
         ensure!(kind.is_editable(), "Этот тип записи нельзя редактировать");
+        let clean_tags = normalize_tags(tags);
         let now = unix_now();
         let tx = self.db.transaction()?;
         let saved = if let Some(id) = id {
@@ -595,8 +642,8 @@ impl Library {
             )?;
             tx.last_insert_rowid()
         };
-        let tags = load_joplin_tags_for_entry(&tx, saved)?;
-        upsert_fts_row(&tx, saved, title, body, &tags)?;
+        replace_entry_tags_tx(&tx, saved, &clean_tags)?;
+        upsert_fts_row(&tx, saved, title, body, &clean_tags)?;
         let slot = draft_slot(id, kind);
         tx.execute("DELETE FROM drafts WHERE slot = ?", [slot])?;
         tx.commit()?;
@@ -747,7 +794,8 @@ impl Library {
             tx.last_insert_rowid()
         };
         replace_workflow_credentials(&tx, entry_id, &creds)?;
-        upsert_fts_row(&tx, entry_id, title, &body, &[])?;
+        let tags = load_entry_tags(&tx, entry_id)?;
+        upsert_fts_row(&tx, entry_id, title, &body, &tags)?;
         tx.commit()?;
         let _ = stage.keep();
 
@@ -962,6 +1010,51 @@ fn joplin_attachment_filename(title: &str, raw_props: &str) -> String {
         .unwrap_or_else(|| title.to_owned())
 }
 
+pub fn parse_tags_input(raw: &str) -> Vec<String> {
+    let items: Vec<String> = raw
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(str::to_owned)
+        .collect();
+    normalize_tags(&items)
+}
+
+pub fn format_tags_input(tags: &[String]) -> String {
+    tags.join(", ")
+}
+
+fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in tags {
+        let cleaned = raw.trim().trim_start_matches('#').trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let key = cleaned.to_lowercase();
+        if seen.insert(key) {
+            out.push(cleaned.to_owned());
+        }
+    }
+    out
+}
+
+pub fn replace_entry_tags_tx(tx: &Transaction<'_>, entry_id: i64, tags: &[String]) -> Result<()> {
+    tx.execute("DELETE FROM entry_tags WHERE entry_id = ?", [entry_id])?;
+    for tag in tags {
+        tx.execute(
+            "INSERT OR IGNORE INTO entry_tags(entry_id, tag) VALUES(?, ?)",
+            params![entry_id, tag],
+        )?;
+    }
+    Ok(())
+}
+
+fn load_entry_tags(db: &Connection, entry_id: i64) -> Result<Vec<String>> {
+    let mut stmt = db.prepare("SELECT tag FROM entry_tags WHERE entry_id = ? ORDER BY tag")?;
+    let rows = stmt.query_map([entry_id], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 pub fn upsert_fts_row(
     tx: &Transaction<'_>,
     id: i64,
@@ -1017,11 +1110,18 @@ fn migrate(db: &mut Connection, root: &Path) -> Result<()> {
             section INTEGER NOT NULL,
             kind TEXT NOT NULL,
             title TEXT NOT NULL,
-            body TEXT NOT NULL
+            body TEXT NOT NULL,
+            tags TEXT NOT NULL DEFAULT ''
          );
          CREATE TABLE IF NOT EXISTS favorites(
             entry INTEGER PRIMARY KEY REFERENCES entries(id) ON DELETE CASCADE
          );
+         CREATE TABLE IF NOT EXISTS entry_tags(
+            entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+            tag TEXT NOT NULL,
+            PRIMARY KEY(entry_id, tag)
+         );
+         CREATE INDEX IF NOT EXISTS idx_entry_tags_tag ON entry_tags(tag);
          CREATE TABLE IF NOT EXISTS joplin_imports(
             batch TEXT PRIMARY KEY,
             archive TEXT NOT NULL
@@ -1141,6 +1241,34 @@ fn migrate(db: &mut Connection, root: &Path) -> Result<()> {
         replace_workflow_credentials(&tx, id, &creds)?;
     }
 
+    let draft_cols: HashSet<String> = {
+        let mut stmt = tx.prepare("PRAGMA table_info(drafts)")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    if !draft_cols.contains("tags") {
+        tx.execute(
+            "ALTER TABLE drafts ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
+            [],
+        )?;
+    }
+
+    // Backfill unified entry_tags from imported Joplin tags (schema v3).
+    tx.execute(
+        "INSERT OR IGNORE INTO entry_tags(entry_id, tag)
+         SELECT note_item.entry_id, trim(t.title)
+         FROM joplin_items rel
+         JOIN joplin_items t
+           ON t.batch = rel.batch AND t.item = lower(json_extract(rel.props, '$.tag_id'))
+         JOIN joplin_items note_item
+           ON note_item.batch = rel.batch
+          AND note_item.item = lower(json_extract(rel.props, '$.note_id'))
+         WHERE rel.kind = 6
+           AND note_item.entry_id IS NOT NULL
+           AND trim(t.title) != ''",
+        [],
+    )?;
+
     // Rebuild FTS indexes cleanly (both unicode61 and trigram).
     tx.execute("DELETE FROM entries_fts", [])?;
     tx.execute("DELETE FROM entries_fts_trigram", [])?;
@@ -1150,7 +1278,7 @@ fn migrate(db: &mut Connection, root: &Path) -> Result<()> {
         rows.collect::<rusqlite::Result<_>>()?
     };
     for (id, title, body) in all_entries {
-        let tags = load_joplin_tags_for_entry(&tx, id)?;
+        let tags = load_entry_tags(&tx, id)?;
         upsert_fts_row(&tx, id, &title, &body, &tags)?;
     }
 
@@ -1172,36 +1300,8 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<EntrySummary> {
         favorite: r.get(7)?,
         created_at: r.get(8)?,
         updated_at: r.get(9)?,
+        tags: Vec::new(),
     })
-}
-
-fn load_joplin_tags(db: &Connection, batch: &str, item_id: &str) -> Result<Vec<String>> {
-    let mut stmt = db.prepare(
-        "SELECT t.title
-         FROM joplin_items rel
-         JOIN joplin_items t
-           ON t.batch = rel.batch AND t.item = lower(json_extract(rel.props, '$.tag_id'))
-         WHERE rel.batch = ? AND rel.kind = 6 AND lower(json_extract(rel.props, '$.note_id')) = ?
-         ORDER BY t.title",
-    )?;
-    let rows = stmt.query_map(params![batch, item_id.to_ascii_lowercase()], |r| {
-        r.get::<_, String>(0)
-    })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
-}
-
-fn load_joplin_tags_for_entry(tx: &Transaction<'_>, entry_id: i64) -> Result<Vec<String>> {
-    let row = tx
-        .query_row(
-            "SELECT batch, item FROM joplin_items WHERE entry_id = ?",
-            [entry_id],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
-        .optional()?;
-    let Some((batch, item_id)) = row else {
-        return Ok(Vec::new());
-    };
-    load_joplin_tags(tx, &batch, &item_id)
 }
 
 fn build_fts_query(query: &str) -> Option<String> {
@@ -1604,13 +1704,14 @@ mod tests {
         let d = tempfile::tempdir()?;
         let mut db = Library::open(d.path())?;
         let section = db.add_section("Временный")?;
-        let cred = db.save_text(None, section, EntryKind::Credential, "API", "Описание")?;
+        let cred = db.save_text(None, section, EntryKind::Credential, "API", "Описание", &[])?;
         let note = db.save_text(
             None,
             section,
             EntryKind::Note,
             "Заметка",
             "Слово для поиска",
+            &[],
         )?;
         let file = d.path().join("doc.txt");
         fs::write(&file, "содержимое")?;
@@ -1699,9 +1800,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut lib = Library::open(dir.path())?;
         let section = lib.add_section("Проект")?;
-        let text = lib.save_text(None, 1, EntryKind::Prompt, "Первый", "Текст")?;
+        let text = lib.save_text(None, 1, EntryKind::Prompt, "Первый", "Текст", &[])?;
         let slot = draft_slot(Some(text), EntryKind::Prompt);
-        lib.keep_draft(&slot, 1, EntryKind::Note, "Черновик", "Продолжение")?;
+        lib.keep_draft(&slot, 1, EntryKind::Note, "Черновик", "Продолжение", "тег1")?;
         drop(lib);
 
         let mut lib = Library::open(dir.path())?;
@@ -1717,8 +1818,15 @@ mod tests {
     fn cyrillic_substring_and_special_char_search_work() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut lib = Library::open(dir.path())?;
-        let n1 = lib.save_text(None, 1, EntryKind::Note, "ПриветМир", "Скидка 100%_off")?;
-        let n2 = lib.save_text(None, 1, EntryKind::Prompt, "AI ассистент", "промокод")?;
+        let n1 = lib.save_text(
+            None,
+            1,
+            EntryKind::Note,
+            "ПриветМир",
+            "Скидка 100%_off",
+            &[],
+        )?;
+        let n2 = lib.save_text(None, 1, EntryKind::Prompt, "AI ассистент", "промокод", &[])?;
         assert!(lib.search_ids("мир")?.contains(&n1));
         assert!(lib.search_ids("КОД")?.contains(&n2));
         assert!(lib.search_ids("100%_")?.contains(&n1));
@@ -1814,6 +1922,59 @@ mod tests {
         assert!(exported.join("references/checklist.md").is_file());
         // Exporting again to the same folder must fail on name collision.
         assert!(lib.export_skill(entry.id, export_target.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn unified_tags_work_across_kinds_and_migrate_from_v2() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let wf = dir.path().join("flow.json");
+        fs::write(&wf, r#"{"name":"Deploy","nodes":[]}"#)?;
+        lib.import(1, &wf)?;
+        let wf_id = lib.entry_summaries()?[0].id;
+        lib.set_entry_tags(wf_id, &["#DevOps".into(), "n8n".into(), "devops".into()])?;
+
+        let note_id = lib.save_text(
+            None,
+            1,
+            EntryKind::Prompt,
+            "Релиз",
+            "Текст",
+            &parse_tags_input("#DevOps, #AI"),
+        )?;
+        assert!(lib.search_ids("DevOps")?.contains(&wf_id));
+        assert!(lib.search_ids("DevOps")?.contains(&note_id));
+        assert_eq!(lib.all_tags()?[0], ("DevOps".into(), 2));
+
+        // Simulate a v2 database with a Joplin tag relation and verify v2 -> v3 backfill.
+        lib.db.execute("DELETE FROM entry_tags", [])?;
+        lib.db.execute(
+            "INSERT INTO joplin_imports(batch, archive) VALUES('b1', 'files/a.jex')",
+            [],
+        )?;
+        lib.db.execute(
+            "INSERT INTO joplin_items(batch, item, kind, title, props, entry_id)
+             VALUES('b1', 'n1', 1, 'Note', '{}', ?)",
+            [note_id],
+        )?;
+        lib.db.execute(
+            "INSERT INTO joplin_items(batch, item, kind, title, props)
+             VALUES('b1', 't1', 5, 'MigratedTag', '{}')",
+            [],
+        )?;
+        lib.db.execute(
+            "INSERT INTO joplin_items(batch, item, kind, title, props)
+             VALUES('b1', 'r1', 6, '', '{\"note_id\":\"N1\",\"tag_id\":\"T1\"}')",
+            [],
+        )?;
+        lib.db.pragma_update(None, "user_version", 2)?;
+        drop(lib);
+
+        let reopened = Library::open(dir.path())?;
+        assert!(reopened.search_ids("MigratedTag")?.contains(&note_id));
+        let detail = reopened.entry_detail(note_id)?.unwrap();
+        assert_eq!(detail.summary.tags, vec!["MigratedTag"]);
         Ok(())
     }
 }

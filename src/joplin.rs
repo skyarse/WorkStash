@@ -1,5 +1,8 @@
 use crate::{
-    library::{asset_path, unix_now, upsert_fts_row, Library, MAX_IMPORT_BYTES, MAX_IMPORT_FILES},
+    library::{
+        asset_path, replace_entry_tags_tx, unix_now, upsert_fts_row, Library, MAX_IMPORT_BYTES,
+        MAX_IMPORT_FILES,
+    },
     model::{EntryKind, JoplinAttachment},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -342,6 +345,7 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
             .get(&note.item_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
+        replace_entry_tags_tx(&tx, entry_id, tags)?;
         upsert_fts_row(&tx, entry_id, display_title, &note.body, tags)?;
     }
 
@@ -933,8 +937,8 @@ mod tests {
         assert_eq!(tag_hits.len(), 1);
         let note_id = *tag_hits.iter().next().unwrap();
         let detail = lib.entry_detail(note_id)?.unwrap();
+        assert_eq!(detail.summary.tags, vec!["LinuxTag"]);
         let meta = detail.joplin.unwrap();
-        assert_eq!(meta.tags, vec!["LinuxTag"]);
         assert_eq!(meta.attachments.len(), 1);
         let (att_path, _) = lib.joplin_attachment(&meta.batch, RES)?.unwrap();
         assert_eq!(fs::read(att_path)?, b"PNGDATA");
@@ -1056,8 +1060,8 @@ mod tests {
 
         let entry_id = summaries[0].id;
         let detail = lib.entry_detail(entry_id)?.unwrap();
+        assert_eq!(detail.summary.tags, vec!["КлипТег"]);
         let meta = detail.joplin.unwrap();
-        assert_eq!(meta.tags, vec!["КлипТег"]);
 
         let preview_path = write_offline_html_preview(
             &lib.root,

@@ -128,6 +128,7 @@ pub struct EntrySummary {
     pub favorite: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    pub tags: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,7 +148,6 @@ pub struct JoplinAttachment {
 #[derive(Clone, Debug)]
 pub struct JoplinMeta {
     pub batch: String,
-    pub tags: Vec<String>,
     pub is_todo: bool,
     pub todo_completed: bool,
     pub is_html: bool,
@@ -186,4 +186,5 @@ pub struct DraftRecord {
     pub kind: EntryKind,
     pub title: String,
     pub body: String,
+    pub tags: String,
 }

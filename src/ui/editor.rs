@@ -62,6 +62,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             });
     });
 
+    ui.label("Теги");
+    changed |= ui
+        .add(
+            egui::TextEdit::singleline(&mut d.tags)
+                .desired_width(f32::INFINITY)
+                .hint_text("через запятую или пробел, например: ai, linux"),
+        )
+        .changed();
+
     ui.label(if d.kind == EntryKind::Credential {
         "Описание доступа (секрет хранится отдельно в системном хранилище)"
     } else {
@@ -136,11 +145,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let Some(d) = app.draft.take() else {
             return;
         };
-        let result = app
-            .library
-            .as_mut()
-            .unwrap()
-            .save_text(d.id, d.section, d.kind, &d.title, &d.body);
+        let parsed_tags = library::parse_tags_input(&d.tags);
+        let result = app.library.as_mut().unwrap().save_text(
+            d.id,
+            d.section,
+            d.kind,
+            &d.title,
+            &d.body,
+            &parsed_tags,
+        );
         match result {
             Ok(id) => {
                 let visible_in_scope = match app.scope {

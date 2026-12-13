@@ -66,6 +66,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if show_workflow_credentials(app, ui) {
         return;
     }
+    show_tags_bar(app, ui);
     show_skill_meta(app, ui);
     show_joplin_meta(app, ui);
 
@@ -179,6 +180,7 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
             kind,
             title: detail.summary.title.clone(),
             body: detail.body.clone(),
+            tags: crate::library::format_tags_input(&detail.summary.tags),
             restored: false,
             dirty_since: None,
         };
@@ -406,6 +408,85 @@ fn show_workflow_credentials(app: &mut App, ui: &mut egui::Ui) -> bool {
     false
 }
 
+fn show_tags_bar(app: &mut App, ui: &mut egui::Ui) {
+    let (entry_id, mut tags) = {
+        let Some(detail) = app.selected_detail.as_ref() else {
+            return;
+        };
+        (detail.summary.id, detail.summary.tags.clone())
+    };
+
+    let mut filter_tag: Option<String> = None;
+    let mut remove_idx: Option<usize> = None;
+    let mut add_submitted = false;
+
+    ui.add_space(2.);
+    ui.horizontal_wrapped(|ui| {
+        for (idx, tag) in tags.iter().enumerate() {
+            let active = app
+                .tag_filter
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(tag));
+            if ui
+                .selectable_label(active, format!("#{tag}"))
+                .on_hover_text("Фильтровать по тегу")
+                .clicked()
+            {
+                filter_tag = Some(tag.clone());
+            }
+            if ui.small_button("×").on_hover_text("Убрать тег").clicked() {
+                remove_idx = Some(idx);
+            }
+        }
+        let edit = ui.add_sized(
+            [115., 24.],
+            egui::TextEdit::singleline(&mut app.new_tag_input).hint_text("+ тег…"),
+        );
+        if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            add_submitted = true;
+        }
+        if !app.new_tag_input.trim().is_empty() && ui.small_button("+").clicked() {
+            add_submitted = true;
+        }
+    });
+
+    if let Some(tag) = filter_tag {
+        if app
+            .tag_filter
+            .as_deref()
+            .is_some_and(|t| t.eq_ignore_ascii_case(&tag))
+        {
+            app.tag_filter = None;
+        } else {
+            app.scope = Scope::All;
+            app.tag_filter = Some(tag);
+        }
+    }
+
+    let mut updated = false;
+    if let Some(idx) = remove_idx {
+        tags.remove(idx);
+        updated = true;
+    }
+    if add_submitted {
+        let added = crate::library::parse_tags_input(&app.new_tag_input);
+        if !added.is_empty() {
+            tags.extend(added);
+            app.new_tag_input.clear();
+            updated = true;
+        }
+    }
+    if updated {
+        let res = app
+            .library
+            .as_mut()
+            .unwrap()
+            .set_entry_tags(entry_id, &tags)
+            .and_then(|()| app.reload());
+        app.report(res);
+    }
+}
+
 fn show_skill_meta(app: &mut App, ui: &mut egui::Ui) {
     let mut open_rel: Option<String> = None;
     {
@@ -476,24 +557,15 @@ fn show_joplin_meta(app: &mut App, ui: &mut egui::Ui) {
         let Some(jmeta) = app.selected_detail.as_ref().and_then(|d| d.joplin.as_ref()) else {
             return;
         };
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if jmeta.is_todo {
-                let status = if jmeta.todo_completed {
-                    "☑ Выполнено"
-                } else {
-                    "☐ Задача"
-                };
-                ui.strong(status);
-            }
-            for tag in &jmeta.tags {
-                ui.label(
-                    RichText::new(format!("#{tag}"))
-                        .small()
-                        .color(appearance::secondary_text(ui)),
-                );
-            }
-        });
+        if jmeta.is_todo {
+            ui.separator();
+            let status = if jmeta.todo_completed {
+                "☑ Выполнено"
+            } else {
+                "☐ Задача"
+            };
+            ui.strong(status);
+        }
         if jmeta.is_encrypted {
             ui.label(
                 RichText::new(
