@@ -21,7 +21,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         (false, _) => "editor.new_text",
         (true, _) => "editor.edit_text",
     };
-    ui.heading(tr(lang, heading_key));
+    ui.heading(
+        if matches!(d.kind, EntryKind::Bookmark | EntryKind::Snippet) {
+            d.kind.label(lang)
+        } else {
+            tr(lang, heading_key)
+        },
+    );
 
     let mut discard_clicked = false;
     if d.restored {
@@ -92,13 +98,71 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         )
         .changed();
 
-    ui.label(if d.kind == EntryKind::Credential {
+    if matches!(d.kind, EntryKind::Bookmark | EntryKind::Credential) {
+        if d.kind == EntryKind::Credential {
+            ui.weak(tr(lang, "editor.public_fields"));
+        }
+        changed |= ui
+            .add(
+                egui::TextEdit::singleline(&mut d.fields.url)
+                    .hint_text(tr(lang, "editor.url"))
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+    }
+    if d.kind == EntryKind::Credential {
+        changed |= ui
+            .add(
+                egui::TextEdit::singleline(&mut d.fields.login)
+                    .hint_text(tr(lang, "access.login"))
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+        changed |= ui
+            .add(
+                egui::TextEdit::singleline(&mut d.fields.expires)
+                    .hint_text(tr(lang, "access.expires"))
+                    .desired_width(f32::INFINITY),
+            )
+            .changed();
+    }
+    if d.kind == EntryKind::Snippet {
+        egui::ComboBox::from_id_salt("language")
+            .selected_text(if d.fields.language.is_empty() {
+                tr(lang, "snippet.plain")
+            } else {
+                &d.fields.language
+            })
+            .show_ui(ui, |ui| {
+                for language in [
+                    "", "rs", "py", "js", "json", "sh", "sql", "html", "css", "yaml", "go", "java",
+                    "cpp", "c", "php", "rb", "xml", "md",
+                ] {
+                    changed |= ui
+                        .selectable_value(
+                            &mut d.fields.language,
+                            language.into(),
+                            if language.is_empty() {
+                                tr(lang, "snippet.plain")
+                            } else {
+                                language
+                            },
+                        )
+                        .changed();
+                }
+            });
+    }
+    ui.label(if d.kind == EntryKind::Snippet {
+        tr(lang, "snippet.code")
+    } else if d.kind == EntryKind::Bookmark {
+        tr(lang, "editor.description")
+    } else if d.kind == EntryKind::Credential {
         tr(lang, "editor.body_credential")
     } else {
         tr(lang, "editor.body_markdown")
     });
 
-    let editor_height = (ui.available_height() - 48.).max(160.);
+    let editor_height = (ui.available_height() - 54.).max(62.);
     egui::ScrollArea::vertical()
         .id_salt("editor-body")
         .max_height(editor_height)
@@ -120,7 +184,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(6.);
     let mut save_clicked = false;
     let mut cancel_clicked = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         save_clicked = ui
             .add_enabled(
                 !d.title.trim().is_empty(),
@@ -131,7 +195,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             cancel_clicked = true;
         }
         if !d.restored
-            && (d.dirty_since.is_some() || !d.title.is_empty() || !d.body.is_empty())
+            && (d.dirty_since.is_some()
+                || !d.title.is_empty()
+                || !d.body.is_empty()
+                || !d.fields.url.is_empty()
+                || !d.fields.login.is_empty()
+                || !d.fields.expires.is_empty()
+                || !d.fields.language.is_empty()
+                || !d.tags.is_empty())
             && ui.button(tr(lang, "editor.discard_draft")).clicked()
         {
             discard_clicked = true;
@@ -168,19 +239,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let Some(d) = app.draft.take() else {
             return;
         };
-        let parsed_tags = library::parse_tags_input(&d.tags);
-        let result = app.library.as_mut().unwrap().save_text(
-            d.id,
-            d.section,
-            d.kind,
-            &d.title,
-            &d.body,
-            &parsed_tags,
-        );
+        let result = app.library.as_mut().unwrap().save_entry(&d);
         match result {
             Ok(id) => {
                 let visible_in_scope = match app.scope {
-                    Scope::All => true,
+                    Scope::All | Scope::Recent => true,
+                    Scope::Trash => false,
                     Scope::Section(s) => s == d.section,
                     Scope::Favorites => d
                         .id
@@ -195,8 +259,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 if !app.query.trim().is_empty() {
                     app.query.clear();
                 }
-                app.select_entry(id, false);
                 let r = app.reload();
+                app.select_entry(id, false);
                 if r.is_ok() {
                     app.status = tr(lang, "status.entry_saved").into();
                 }

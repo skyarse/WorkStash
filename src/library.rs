@@ -1,7 +1,9 @@
 use crate::i18n::{msg, msg_fmt};
+#[cfg(test)]
+use crate::model::EntryFields;
 use crate::model::{
-    DraftRecord, EntryDetail, EntryKind, EntryRevision, EntrySummary, JoplinAttachment, JoplinMeta,
-    N8nProfile, SkillMeta, WorkflowCredential,
+    Draft, DraftRecord, EntryDetail, EntryKind, EntryRevision, EntrySummary, JoplinAttachment,
+    JoplinMeta, N8nProfile, SkillMeta, WorkflowCredential,
 };
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -15,7 +17,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 pub const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_IMPORT_FILES: usize = 10_000;
 pub const PREVIEW_LIMIT: usize = 64 * 1024;
@@ -88,8 +90,7 @@ impl Library {
         Ok(())
     }
 
-    pub fn delete_section(&mut self, id: i64, delete_entries: bool) -> Result<Vec<String>> {
-        let _guard = self.asset_write_guard()?;
+    pub fn delete_section(&mut self, id: i64, trash_entries: bool) -> Result<()> {
         ensure!(id != 1, msg("error.delete_inbox"));
         let tx = self.db.transaction()?;
         let entry_ids: Vec<i64> = {
@@ -97,21 +98,86 @@ impl Library {
             let rows = stmt.query_map([id], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        let cleanup = if delete_entries && !entry_ids.is_empty() {
-            delete_entries_tx(&tx, &entry_ids)?
-        } else {
-            if !entry_ids.is_empty() {
-                move_entries_tx(&tx, &entry_ids, 1)?;
-            }
-            DeleteCleanup::default()
-        };
+        move_entries_tx(&tx, &entry_ids, 1)?;
+        if trash_entries {
+            trash_tx(&tx, &entry_ids)?;
+        }
         let affected = tx.execute("DELETE FROM sections WHERE id = ?", [id])?;
         ensure!(affected == 1, msg("error.section_missing"));
         tx.execute("UPDATE drafts SET section = 1 WHERE section = ?", [id])?;
         tx.commit()?;
 
-        self.apply_delete_cleanup(&cleanup);
-        Ok(cleanup.secret_tokens)
+        Ok(())
+    }
+
+    pub fn trash_entries(&mut self, ids: &[i64]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        trash_tx(&tx, ids)?;
+        Ok(tx.commit()?)
+    }
+
+    pub fn trash(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.db.prepare(
+            "SELECT id,title FROM entries WHERE trashed_at IS NOT NULL
+             ORDER BY trashed_at DESC,id DESC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn restore(&self, id: i64) -> Result<()> {
+        ensure!(
+            self.db.execute(
+                "UPDATE entries SET trashed_at=NULL WHERE id=? AND trashed_at IS NOT NULL",
+                [id]
+            )? == 1,
+            msg("error.entry")
+        );
+        Ok(())
+    }
+
+    pub fn record_use(&self, id: i64) -> Result<i64> {
+        Ok(self.db.query_row(
+            "UPDATE entries SET last_used = (SELECT COALESCE(MAX(last_used),0)+1 FROM entries)
+            WHERE id=? AND trashed_at IS NULL RETURNING last_used",
+            [id],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn add_secret(&self, id: i64, name: &str) -> Result<String> {
+        let name = name.trim();
+        ensure!(!name.is_empty(), msg("error.title"));
+        let normalized = name.to_lowercase();
+        ensure!(
+            ![crate::i18n::Lang::En, crate::i18n::Lang::Ru]
+                .iter()
+                .any(|&lang| crate::i18n::tr(lang, "access.primary").to_lowercase() == normalized),
+            msg("access.duplicate")
+        );
+        self.db
+            .query_row(
+                "INSERT INTO credential_secrets(entry_id,name)
+             SELECT id,? FROM entries WHERE id=? AND kind='credential' AND trashed_at IS NULL
+             ON CONFLICT(entry_id,name) DO NOTHING RETURNING token",
+                params![name, id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .context(msg("access.duplicate"))
+    }
+
+    pub fn remove_secret(&mut self, id: i64, token: &str) -> Result<()> {
+        let tx = self.db.transaction()?;
+        ensure!(
+            tx.execute(
+                "DELETE FROM credential_secrets WHERE entry_id=? AND token=?",
+                params![id, token]
+            )? == 1,
+            msg("error.entry")
+        );
+        tx.execute("INSERT INTO pending_secret_deletions VALUES(?)", [token])?;
+        Ok(tx.commit()?)
     }
 
     pub fn entry_summaries(&self) -> Result<Vec<EntrySummary>> {
@@ -119,7 +185,7 @@ impl Library {
         {
             let mut stmt = self
                 .db
-                .prepare("SELECT entry_id, tag FROM entry_tags ORDER BY tag")?;
+                .prepare("SELECT entry_id, tag FROM entry_tags JOIN entries ON entries.id=entry_id WHERE trashed_at IS NULL ORDER BY tag")?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
             for row in rows {
                 let (entry_id, tag) = row?;
@@ -128,9 +194,10 @@ impl Library {
         }
         let mut stmt = self.db.prepare(
             "SELECT e.id, e.section, e.kind, e.title, e.asset, e.source, e.token,
-                    f.entry IS NOT NULL, e.created_at, e.updated_at
+                    f.entry IS NOT NULL, e.created_at, e.updated_at, e.last_used
              FROM entries e
              LEFT JOIN favorites f ON f.entry = e.id
+             WHERE e.trashed_at IS NULL
              ORDER BY e.updated_at DESC, e.id DESC",
         )?;
         let rows = stmt.query_map([], row_to_summary)?;
@@ -146,7 +213,7 @@ impl Library {
     pub fn all_tags(&self) -> Result<Vec<(String, usize)>> {
         let mut stmt = self.db.prepare(
             "SELECT tag, COUNT(*) AS cnt
-             FROM entry_tags
+             FROM entry_tags JOIN entries ON entries.id=entry_id WHERE trashed_at IS NULL
              GROUP BY tag
              ORDER BY cnt DESC, tag ASC",
         )?;
@@ -184,15 +251,15 @@ impl Library {
             .db
             .query_row(
                 "SELECT e.id, e.section, e.kind, e.title, e.asset, e.source, e.token,
-                        f.entry IS NOT NULL, e.created_at, e.updated_at, e.body
+                        f.entry IS NOT NULL, e.created_at, e.updated_at, e.last_used, e.body, e.fields
                  FROM entries e
                  LEFT JOIN favorites f ON f.entry = e.id
-                 WHERE e.id = ?",
+                 WHERE e.id = ? AND e.trashed_at IS NULL",
                 [id],
-                |r| Ok((row_to_summary(r)?, r.get::<_, String>(10)?)),
+                |r| Ok((row_to_summary(r)?, r.get::<_, String>(11)?, r.get::<_, String>(12)?)),
             )
             .optional()?;
-        let Some((mut summary, body)) = row else {
+        let Some((mut summary, body, raw_fields)) = row else {
             return Ok(None);
         };
         summary.tags = load_entry_tags(&self.db, id)?;
@@ -232,7 +299,18 @@ impl Library {
         } else {
             Vec::new()
         };
+        let secrets = if summary.kind == EntryKind::Credential {
+            let mut stmt = self.db.prepare(
+                "SELECT name,token FROM credential_secrets WHERE entry_id=? ORDER BY name",
+            )?;
+            let rows = stmt.query_map([id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        } else {
+            Vec::new()
+        };
         Ok(Some(EntryDetail {
+            fields: serde_json::from_str(&raw_fields)?,
+            secrets,
             summary,
             body,
             workflow_creds,
@@ -404,7 +482,11 @@ impl Library {
         let kind = EntryKind::from_db_str(&kind_str);
         if matches!(
             kind,
-            EntryKind::Note | EntryKind::Prompt | EntryKind::Joplin | EntryKind::Skill
+            EntryKind::Note
+                | EntryKind::Prompt
+                | EntryKind::Joplin
+                | EntryKind::Skill
+                | EntryKind::Snippet
         ) {
             let text = self.full_entry_text(id)?.context(msg("error.text"))?;
             crate::app::write_atomic(dest, text.as_bytes())?;
@@ -484,7 +566,7 @@ impl Library {
         let row = self
             .db
             .query_row(
-                "SELECT kind, asset, body FROM entries WHERE id = ?",
+                "SELECT kind, asset, CASE WHEN kind='bookmark' THEN json_extract(fields,'$.url') ELSE body END FROM entries WHERE id = ? AND trashed_at IS NULL",
                 [id],
                 |r| {
                     Ok((
@@ -594,6 +676,12 @@ impl Library {
             }
         }
 
+        let mut hidden = self
+            .db
+            .prepare("SELECT id FROM entries WHERE trashed_at IS NOT NULL")?;
+        for id in hidden.query_map([], |r| r.get::<_, i64>(0))? {
+            matched.remove(&id?);
+        }
         Ok(matched)
     }
 
@@ -602,7 +690,7 @@ impl Library {
             "SELECT DISTINCT e.id, e.section, e.title
              FROM workflow_credentials wc
              JOIN entries e ON e.id = wc.entry_id
-             WHERE wc.cred_name = ?
+             WHERE wc.cred_name = ? AND e.trashed_at IS NULL
              ORDER BY e.title",
         )?;
         let rows = stmt.query_map([cred_name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -613,7 +701,7 @@ impl Library {
         Ok(self
             .db
             .query_row(
-                "SELECT entry_id FROM joplin_items WHERE batch = ? AND item = ? AND kind = 1",
+                "SELECT entry_id FROM joplin_items WHERE batch = ? AND item = ? AND kind = 1 AND entry_id IN (SELECT id FROM entries WHERE trashed_at IS NULL)",
                 params![batch, item_id.to_ascii_lowercase()],
                 |r| r.get::<_, Option<i64>>(0),
             )
@@ -742,12 +830,19 @@ impl Library {
         Ok(())
     }
 
-    pub fn delete_entries(&mut self, ids: &[i64]) -> Result<Vec<String>> {
+    pub fn purge_trash(&mut self, ids: &[i64]) -> Result<Vec<String>> {
         let _guard = self.asset_write_guard()?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
         let tx = self.db.transaction()?;
+        {
+            let mut check =
+                tx.prepare("SELECT 1 FROM entries WHERE id=? AND trashed_at IS NOT NULL")?;
+            for id in ids {
+                ensure!(check.exists([id])?, msg("error.entry"));
+            }
+        }
         let cleanup = delete_entries_tx(&tx, ids)?;
         tx.commit()?;
         self.apply_delete_cleanup(&cleanup);
@@ -770,10 +865,18 @@ impl Library {
         Ok(self
             .db
             .query_row(
-                "SELECT section, kind, title, body, tags FROM drafts WHERE slot = ?",
+                "SELECT section, kind, title, body, tags, fields FROM drafts WHERE slot = ?",
                 [slot],
                 |r| {
+                    let raw: String = r.get(5)?;
                     Ok(DraftRecord {
+                        fields: serde_json::from_str(&raw).map_err(|err| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                5,
+                                rusqlite::types::Type::Text,
+                                Box::new(err),
+                            )
+                        })?,
                         section: r.get(0)?,
                         kind: EntryKind::from_db_str(&r.get::<_, String>(1)?),
                         title: r.get(2)?,
@@ -785,19 +888,10 @@ impl Library {
             .optional()?)
     }
 
-    pub fn keep_draft(
-        &self,
-        slot: &str,
-        section: i64,
-        kind: EntryKind,
-        title: &str,
-        body: &str,
-        tags: &str,
-    ) -> Result<()> {
+    pub fn keep_draft(&self, d: &Draft) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO drafts(slot, section, kind, title, body, tags)
-             VALUES(?, ?, ?, ?, ?, ?)",
-            params![slot, section, kind.as_db_str(), title, body, tags],
+            "INSERT OR REPLACE INTO drafts(slot, section, kind, title, body, tags,fields) VALUES(?, ?, ?, ?, ?, ?, ?)",
+            params![draft_slot(d.id,d.kind),d.section,d.kind.as_db_str(),d.title,d.body,d.tags,serde_json::to_string(&d.fields)?],
         )?;
         Ok(())
     }
@@ -808,6 +902,7 @@ impl Library {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn save_text(
         &mut self,
         id: Option<i64>,
@@ -817,15 +912,40 @@ impl Library {
         body: &str,
         tags: &[String],
     ) -> Result<i64> {
-        let title = title.trim();
+        self.save_entry(&Draft {
+            id,
+            section,
+            kind,
+            title: title.into(),
+            body: body.into(),
+            tags: format_tags_input(tags),
+            fields: EntryFields::default(),
+            restored: false,
+            dirty_since: None,
+        })
+    }
+
+    pub fn save_entry(&mut self, draft: &Draft) -> Result<i64> {
+        let (id, section, kind) = (draft.id, draft.section, draft.kind);
+        let title = draft.title.trim();
+        let body = &draft.body;
+        let fields = &draft.fields;
+        crate::model::expiry(&fields.expires)?;
+        if kind == EntryKind::Bookmark || !fields.url.trim().is_empty() {
+            crate::model::web_url(&fields.url)?;
+        }
         ensure!(!title.is_empty(), msg("error.title"));
         ensure!(kind.is_editable(), msg("error.read_only"));
-        let clean_tags = normalize_tags(tags);
+        let clean_tags = parse_tags_input(&draft.tags);
         let now = unix_now();
         let tx = self.db.transaction()?;
         let saved = if let Some(id) = id {
             let current: Option<String> = tx
-                .query_row("SELECT kind FROM entries WHERE id = ?", [id], |r| r.get(0))
+                .query_row(
+                    "SELECT kind FROM entries WHERE id = ? AND trashed_at IS NULL",
+                    [id],
+                    |r| r.get(0),
+                )
                 .optional()?;
             let current = current
                 .map(|s| EntryKind::from_db_str(&s))
@@ -836,6 +956,8 @@ impl Library {
                     EntryKind::Note | EntryKind::Prompt,
                     EntryKind::Note | EntryKind::Prompt
                 ) | (EntryKind::Credential, EntryKind::Credential)
+                    | (EntryKind::Bookmark, EntryKind::Bookmark)
+                    | (EntryKind::Snippet, EntryKind::Snippet)
                     | (EntryKind::Joplin, EntryKind::Joplin)
             );
             ensure!(allowed, msg("error.entry"));
@@ -854,7 +976,15 @@ impl Library {
             tx.last_insert_rowid()
         };
         replace_entry_tags_tx(&tx, saved, &clean_tags)?;
-        upsert_fts_row(&tx, saved, title, body, &clean_tags)?;
+        tx.execute(
+            "UPDATE entries SET fields=? WHERE id=?",
+            params![serde_json::to_string(fields)?, saved],
+        )?;
+        let indexed = format!(
+            "{body}\n{}\n{}\n{}",
+            fields.url, fields.login, fields.language
+        );
+        upsert_fts_row(&tx, saved, title, &indexed, &clean_tags)?;
         let slot = draft_slot(id, kind);
         tx.execute("DELETE FROM drafts WHERE slot = ?", [slot])?;
         tx.commit()?;
@@ -968,6 +1098,13 @@ impl Library {
             )
             .optional()?;
 
+        if let Some((id, ..)) = &previous {
+            ensure!(
+                !tx.prepare("SELECT 1 FROM entries WHERE id=? AND trashed_at IS NOT NULL")?
+                    .exists([id])?,
+                msg("error.in_trash")
+            );
+        }
         let old_value = previous
             .as_ref()
             .and_then(|row| row.3.as_deref())
@@ -1147,9 +1284,9 @@ impl Library {
     }
 
     pub fn imported_sources(&self) -> Result<HashSet<String>> {
-        let mut stmt = self
-            .db
-            .prepare("SELECT source FROM entries WHERE source IS NOT NULL")?;
+        let mut stmt = self.db.prepare(
+            "SELECT source FROM entries WHERE source IS NOT NULL AND trashed_at IS NULL",
+        )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
@@ -1159,6 +1296,8 @@ pub fn draft_slot(id: Option<i64>, kind: EntryKind) -> String {
     match id {
         Some(id) => format!("edit/{id}"),
         None if kind == EntryKind::Credential => "new/access".into(),
+        None if kind == EntryKind::Bookmark => "new/bookmark".into(),
+        None if kind == EntryKind::Snippet => "new/snippet".into(),
         None => "new/text".into(),
     }
 }
@@ -1202,6 +1341,17 @@ fn move_entries_tx(tx: &Transaction<'_>, ids: &[i64], section: i64) -> Result<()
     Ok(())
 }
 
+fn trash_tx(tx: &Transaction<'_>, ids: &[i64]) -> Result<()> {
+    let now = unix_now();
+    for id in ids {
+        tx.execute(
+            "UPDATE entries SET trashed_at=? WHERE id=? AND trashed_at IS NULL",
+            params![now, id],
+        )?;
+    }
+    Ok(())
+}
+
 fn delete_entries_tx(tx: &Transaction<'_>, ids: &[i64]) -> Result<DeleteCleanup> {
     let mut cleanup = DeleteCleanup::default();
     let mut affected_batches: BTreeSet<String> = BTreeSet::new();
@@ -1229,6 +1379,15 @@ fn delete_entries_tx(tx: &Transaction<'_>, ids: &[i64]) -> Result<DeleteCleanup>
                 [&token],
             )?;
             cleanup.secret_tokens.push(token);
+            let mut stmt = tx.prepare("SELECT token FROM credential_secrets WHERE entry_id=?")?;
+            for row in stmt.query_map([id], |r| r.get::<_, String>(0))? {
+                let extra = row?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO pending_secret_deletions VALUES(?)",
+                    [&extra],
+                )?;
+                cleanup.secret_tokens.push(extra);
+            }
         }
         if let Some(rel) = asset {
             cleanup.assets_to_remove.push(rel);
@@ -1456,6 +1615,51 @@ fn migrate(db: &mut Connection, root: &Path, version: i32) -> Result<()> {
          );",
     )?;
 
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS credential_secrets(
+        entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+        name TEXT NOT NULL, token TEXT NOT NULL UNIQUE DEFAULT (lower(hex(randomblob(16)))),
+        PRIMARY KEY(entry_id,name)
+    );",
+    )?;
+    for (table, column, sql) in [
+        (
+            "entries",
+            "trashed_at",
+            "ALTER TABLE entries ADD COLUMN trashed_at INTEGER",
+        ),
+        (
+            "entries",
+            "last_used",
+            "ALTER TABLE entries ADD COLUMN last_used INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "entries",
+            "fields",
+            "ALTER TABLE entries ADD COLUMN fields TEXT NOT NULL DEFAULT '{}'",
+        ),
+        (
+            "drafts",
+            "fields",
+            "ALTER TABLE drafts ADD COLUMN fields TEXT NOT NULL DEFAULT '{}'",
+        ),
+    ] {
+        if !tx
+            .prepare("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")?
+            .exists([table, column])?
+        {
+            tx.execute_batch(sql)?;
+        }
+    }
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_entries_last_used ON entries(last_used);
+         CREATE INDEX IF NOT EXISTS idx_trash ON entries(trashed_at) WHERE trashed_at IS NOT NULL;",
+    )?;
+    if version == 5 {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        return Ok(tx.commit()?);
+    }
+
     // Upgrade older databases created before timestamps existed.
     let existing_cols: HashSet<String> = {
         let mut stmt = tx.prepare("PRAGMA table_info(entries)")?;
@@ -1596,6 +1800,7 @@ fn row_to_summary(r: &rusqlite::Row<'_>) -> rusqlite::Result<EntrySummary> {
         favorite: r.get(7)?,
         created_at: r.get(8)?,
         updated_at: r.get(9)?,
+        last_used: r.get(10)?,
         tags: Vec::new(),
     })
 }
@@ -2112,13 +2317,13 @@ mod tests {
             .token;
 
         // Moving section entries to Inbox on section deletion.
-        let tokens = db.delete_section(section, false)?;
-        assert!(tokens.is_empty());
+        db.delete_section(section, false)?;
         assert!(db.entry_summaries()?.iter().all(|e| e.section == 1));
 
         // Deleting all entries removes files, FTS entries, and returns credential token.
         let all_ids: Vec<i64> = db.entry_summaries()?.iter().map(|e| e.id).collect();
-        let tokens = db.delete_entries(&all_ids)?;
+        db.trash_entries(&all_ids)?;
+        let tokens = db.purge_trash(&all_ids)?;
         assert_eq!(tokens, vec![cred_token]);
         assert!(db.entry_summaries()?.is_empty());
         assert!(db.search_ids("Слово")?.is_empty());
@@ -2189,7 +2394,17 @@ mod tests {
         let section = lib.add_section("Проект")?;
         let text = lib.save_text(None, 1, EntryKind::Prompt, "Первый", "Текст", &[])?;
         let slot = draft_slot(Some(text), EntryKind::Prompt);
-        lib.keep_draft(&slot, 1, EntryKind::Note, "Черновик", "Продолжение", "тег1")?;
+        lib.keep_draft(&Draft {
+            id: Some(text),
+            section: 1,
+            kind: EntryKind::Note,
+            title: "Черновик".into(),
+            body: "Продолжение".into(),
+            tags: "тег1".into(),
+            fields: EntryFields::default(),
+            restored: false,
+            dirty_since: None,
+        })?;
         drop(lib);
 
         let mut lib = Library::open(dir.path())?;
@@ -2502,7 +2717,8 @@ mod tests {
         let entry = &lib.entry_summaries()?[0];
         let backup = fs::File::open(other.root.join("files"))?;
         backup.try_lock()?;
-        assert!(lib.delete_entries(&[entry.id]).is_err());
+        lib.trash_entries(&[entry.id])?;
+        assert!(lib.purge_trash(&[entry.id]).is_err());
         drop(backup);
         fs::remove_file(lib.root.join(entry.asset.as_ref().unwrap()))?;
         assert!(other.backup_to_archive(&dest).is_err());
@@ -2518,7 +2734,9 @@ mod tests {
         lib.save_text(None, section, EntryKind::Credential, "example", "", &[])?;
         let (pid, token) = lib.save_n8n_profile("example", "https://n8n.example")?;
         lib.delete_n8n_profile(pid)?;
-        let tokens = lib.delete_section(section, true)?;
+        lib.delete_section(section, true)?;
+        assert_eq!(lib.pending_deletions()?.len(), 1);
+        let tokens = lib.purge_trash(&[lib.trash()?[0].0])?;
         drop(lib);
         let mut reopened = Library::open(dir.path())?;
         assert_eq!(reopened.pending_deletions()?.len(), 2);
@@ -2535,6 +2753,127 @@ mod tests {
             .pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
         drop(lib);
         assert!(Library::open(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn migrate_v5_preserves_search_and_existing_cards() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut old = Library::open(dir.path())?;
+        let id = old.save_text(None, 1, EntryKind::Credential, "Legacy", "Notes", &[])?;
+        let token = old.entry_detail(id)?.unwrap().summary.token;
+        old.db.execute_batch(
+            "DROP TABLE credential_secrets;
+            DROP INDEX idx_entries_last_used;
+            DROP INDEX idx_trash;
+            ALTER TABLE entries DROP COLUMN last_used;
+            ALTER TABLE entries DROP COLUMN trashed_at;
+            ALTER TABLE entries DROP COLUMN fields;
+            ALTER TABLE drafts DROP COLUMN fields;
+            PRAGMA user_version=5;",
+        )?;
+        drop(old);
+        let lib = Library::open(dir.path())?;
+        assert!(lib.search_ids("Notes")?.contains(&id));
+        let card = lib.entry_detail(id)?.unwrap();
+        assert_eq!(card.summary.token, token);
+        assert!(card.fields.login.is_empty());
+        assert_eq!(card.summary.last_used, 0);
+        assert!(lib.trash()?.is_empty());
+        assert_ne!(lib.add_secret(id, "secondary")?, token);
+        Ok(())
+    }
+
+    #[test]
+    fn trash_preserves_named_secrets_until_confirmed_purge() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let section = lib.add_section("work")?;
+        let id = lib.save_text(None, section, EntryKind::Credential, "Service", "", &[])?;
+        let primary = lib.entry_detail(id)?.unwrap().summary.token;
+        let first = lib.add_secret(id, "API")?;
+        let other = lib.add_secret(id, "Deploy")?;
+        assert!(lib.add_secret(id, " API ").is_err());
+        assert!(lib.add_secret(id, "Основной").is_err());
+        assert_ne!(first, other);
+        assert!(lib.purge_trash(&[id]).is_err());
+        lib.trash_entries(&[id])?;
+        drop(lib);
+        let mut lib = Library::open(dir.path())?;
+        assert!(lib.entry_detail(id)?.is_none());
+        assert!(lib.entry_summaries()?.is_empty());
+        assert!(lib.search_ids("Service")?.is_empty());
+        assert!(lib.pending_deletions()?.is_empty());
+        lib.restore(id)?;
+        assert_eq!(lib.entry_detail(id)?.unwrap().summary.section, section);
+        assert!(lib.search_ids("Service")?.contains(&id));
+        lib.delete_section(section, true)?;
+        lib.restore(id)?;
+        let detail = lib.entry_detail(id)?.unwrap();
+        assert_eq!(detail.summary.section, 1);
+        assert_eq!(
+            detail.secrets,
+            [
+                ("API".into(), first.clone()),
+                ("Deploy".into(), other.clone())
+            ]
+        );
+        lib.remove_secret(id, &first)?;
+        assert_eq!(lib.pending_deletions()?, [first]);
+        lib.trash_entries(&[id])?;
+        let tokens = lib.purge_trash(&[id])?;
+        assert!(tokens.contains(&primary) && tokens.contains(&other));
+        assert_eq!(lib.pending_deletions()?.len(), 3);
+        assert!(lib.restore(id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bookmark_and_snippet_fields_survive_draft_save_and_copy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let mut d = Draft {
+            id: None,
+            section: 1,
+            kind: EntryKind::Bookmark,
+            title: "Website".into(),
+            body: "Documentation".into(),
+            tags: String::new(),
+            fields: EntryFields::default(),
+            restored: false,
+            dirty_since: None,
+        };
+        for url in ["", "file:///tmp", "https://name@example.org"] {
+            d.fields.url = url.into();
+            assert!(lib.save_entry(&d).is_err());
+        }
+        d.fields.url = "https://www.example.org/guide".into();
+        lib.keep_draft(&d)?;
+        let slot = draft_slot(None, d.kind);
+        assert_eq!(lib.draft(&slot)?.unwrap().fields.url, d.fields.url);
+        let link = lib.save_entry(&d)?;
+        assert!(lib.draft(&slot)?.is_none());
+        assert!(lib.search_ids("example.org")?.contains(&link));
+        assert_eq!(lib.full_entry_text(link)?.unwrap(), d.fields.url);
+        d.kind = EntryKind::Snippet;
+        d.fields = EntryFields {
+            language: "rs".into(),
+            ..Default::default()
+        };
+        d.body = "fn main() {\n    work();\n}\n".into();
+        let code = lib.save_entry(&d)?;
+        assert_eq!(lib.entry_detail(code)?.unwrap().fields.language, "rs");
+        assert_eq!(lib.full_entry_text(code)?.unwrap(), d.body);
+        d.kind = EntryKind::Credential;
+        d.fields = EntryFields {
+            login: "operator".into(),
+            expires: "2027-02-29".into(),
+            ..Default::default()
+        };
+        assert!(lib.save_entry(&d).is_err());
+        d.fields.expires = "2028-02-29".into();
+        let card = lib.save_entry(&d)?;
+        assert!(lib.search_ids("operator")?.contains(&card));
         Ok(())
     }
 }

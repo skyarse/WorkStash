@@ -29,6 +29,15 @@ For desktop menu integration and automatic delta updates via `.zsync`, open the 
 - **Hot backups & export:** Create a consistent `.tar.gz` library backup via SQLite `VACUUM INTO` without closing the app (desktop keyring secrets are not included in backups), or export individual entries (`.md`, `.json`, `.csv`).
 - **Themes & languages:** Supports **System**, **Light**, and **Dark** themes and **System**, **English**, and **Russian** interface languages without restarting.
 
+## Testing the dev branch
+
+Back up your library before testing. Opening it in this build upgrades the catalog to schema 6. Use a copy if you need to keep using the stable version. Back up the desktop keyring separately.
+
+- **Quick jump** uses the catalog search row. Press `Ctrl+K` to search across sections, then use the arrow keys to select a result. Press `Enter` to open, `Shift+Enter` to copy text or a bookmark URL, or `Esc` to resume the previous filter. `Ctrl+F` searches the current view.
+- **Recent** lists opened and copied items. **Trash** keeps files and linked secrets until you confirm permanent deletion. Restoring an item returns it to its original section or to Inbox if the section was removed.
+- **Bookmarks and code snippets** support HTTP(S) links and syntax highlighting. **Access cards** support a login, URL, expiration date, multiple named secrets and a password generator. Save generated values explicitly with **Save secret**. URLs, logins, field names and notes are searchable or visible in the library. Keep sensitive values in the secret fields.
+- **Settings** offers optional login startup, system tray and a desktop shortcut for quick jump while WorkStash is running. The shortcut requires the desktop GlobalShortcuts portal, which chooses the final binding (suggested `Ctrl+Alt+Space`). Closing the window keeps the app running only with an active tray. Use the tray menu to quit.
+
 ## Storage
 
 WorkStash stores its SQLite catalog (`catalog.sqlite3`) and imported files inside a private `WorkStash.library` (`0700`) folder in the directory you choose. Workflow JSON and data table snapshots preserve their original contents — treat the library folder as private. Manually entered secrets and saved n8n API keys are stored separately in your desktop keyring, which should be backed up independently.

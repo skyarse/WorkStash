@@ -7,7 +7,7 @@ use crate::{
     import::{self, ImportJob},
     joplin,
     library::{self, Library},
-    model::{EntryDetail, EntryKind, EntrySummary, N8nProfile},
+    model::{Draft, EntryDetail, EntryKind, EntrySummary, N8nProfile},
     panel::{OpenPanel, Panel},
     remote::{self, Choice, Remote, Resource, Snapshot},
     table::TableState,
@@ -99,17 +99,6 @@ pub struct BulkRefreshJob {
     pub errors: Vec<String>,
 }
 
-pub struct Draft {
-    pub id: Option<i64>,
-    pub section: i64,
-    pub kind: EntryKind,
-    pub title: String,
-    pub body: String,
-    pub tags: String,
-    pub restored: bool,
-    pub dirty_since: Option<Instant>,
-}
-
 pub enum ServerReply {
     List(Vec<Choice>),
     Downloaded(Snapshot),
@@ -184,6 +173,8 @@ pub struct PromptFillState {
 }
 
 pub struct App {
+    pub launcher: Option<std::rc::Rc<std::cell::RefCell<crate::launcher::Launcher>>>,
+    pub launch_action: Option<crate::launcher::Action>,
     pub appearance: Option<appearance::Appearance>,
     pub lang_pref: LangPreference,
     pub panel: Option<OpenPanel>,
@@ -200,6 +191,8 @@ pub struct App {
     pub table: Option<TableState>,
     pub library: Option<Library>,
     pub entries: Vec<EntrySummary>,
+    pub trash: Vec<(i64, String)>,
+    pub access: ui::access::AccessState,
     pub sections: Vec<(i64, String)>,
     pub tags: Vec<(String, usize)>,
     pub n8n_profiles: Vec<N8nProfile>,
@@ -234,6 +227,8 @@ pub struct App {
 impl Default for App {
     fn default() -> Self {
         Self {
+            launcher: None,
+            launch_action: None,
             appearance: None,
             lang_pref: LangPreference::Ru,
             panel: None,
@@ -250,6 +245,8 @@ impl Default for App {
             table: None,
             library: None,
             entries: Vec::new(),
+            trash: Vec::new(),
+            access: Default::default(),
             sections: Vec::new(),
             tags: Vec::new(),
             n8n_profiles: Vec::new(),
@@ -310,6 +307,7 @@ impl App {
         self.try_flush_draft()?;
         let lib = Library::open(path)?;
         let entries = lib.entry_summaries()?;
+        let trash = lib.trash()?;
         let sections = lib.sections()?;
         let tags = lib.all_tags()?;
         let n8n_profiles = lib.n8n_profiles()?;
@@ -320,6 +318,7 @@ impl App {
         self.pending_cleanup = !lib.pending_deletions()?.is_empty();
         self.library = Some(lib);
         self.entries = entries;
+        self.trash = trash;
         self.sections = sections;
         self.tags = tags;
         self.n8n_profiles = n8n_profiles;
@@ -349,6 +348,7 @@ impl App {
         self.export_job = None;
         self.bulk_refresh_job = None;
         self.secret_jobs.clear();
+        self.access = Default::default();
         self.secret = Zeroizing::new(String::new());
         self.query.clear();
         self.status.clear();
@@ -392,6 +392,7 @@ impl App {
         let lib = self.library.as_ref().context(msg("error.open_library"))?;
         self.sections = lib.sections()?;
         let entries = lib.entry_summaries()?;
+        let trash = lib.trash()?;
         if let Some(palette) = &mut self.palette {
             palette.restore_id = palette
                 .results
@@ -402,6 +403,7 @@ impl App {
             palette.results.clear();
         }
         self.entries = entries;
+        self.trash = trash;
         self.catalog_view.invalidate();
         self.tags = lib.all_tags()?;
         self.n8n_profiles = lib.n8n_profiles()?;
@@ -450,6 +452,7 @@ impl App {
             return;
         }
         self.scope = scope;
+        self.palette = None;
         self.selected = None;
         self.selected_detail = None;
         self.rendered_markdown.clear();
@@ -461,6 +464,7 @@ impl App {
         self.tag_filter = None;
         self.selecting = false;
         self.marked.clear();
+        self.access = Default::default();
         self.secret = Zeroizing::new(String::new());
     }
 
@@ -483,8 +487,10 @@ impl App {
         }
         self.draft = None;
         self.selected = Some(id);
+        self.access = Default::default();
         self.secret = Zeroizing::new(String::new());
         self.load_selected_detail(id);
+        self.record_use(id);
     }
 
     pub fn navigate_to(&mut self, id: i64, scope: Scope, kind_filter: Option<EntryKind>) {
@@ -508,8 +514,10 @@ impl App {
         self.marked.clear();
         self.draft = None;
         self.selected = Some(id);
+        self.access = Default::default();
         self.secret = Zeroizing::new(String::new());
         self.load_selected_detail(id);
+        self.record_use(id);
     }
 
     pub fn navigate_back(&mut self) {
@@ -525,8 +533,10 @@ impl App {
                 self.marked.clear();
                 self.draft = None;
                 self.selected = Some(prev.id);
+                self.access = Default::default();
                 self.secret = Zeroizing::new(String::new());
                 self.load_selected_detail(prev.id);
+                self.record_use(prev.id);
                 return;
             }
         }
@@ -544,6 +554,7 @@ impl App {
         self.preview_truncated = false;
         self.linked_workflows.clear();
         self.nav_history.clear();
+        self.access = Default::default();
         self.secret = Zeroizing::new(String::new());
     }
 
@@ -571,6 +582,7 @@ impl App {
                 self.selected_detail = Some(detail);
             }
             Ok(None) => {
+                self.access = Default::default();
                 self.secret = Zeroizing::default();
                 self.selected = None;
                 self.selected_detail = None;
@@ -580,6 +592,33 @@ impl App {
             }
             Err(err) => {
                 self.status = format!("{err:#}");
+            }
+        }
+    }
+
+    pub fn copy_entry_text(&mut self, id: i64, ctx: &egui::Context) {
+        let Some(lib) = self.library.as_ref() else {
+            return;
+        };
+        match lib.full_entry_text(id) {
+            Ok(Some(text)) => {
+                ctx.copy_text(text);
+                self.status = i18n::tr(self.lang(), "status.text_copied").into();
+                self.record_use(id);
+            }
+            Ok(None) => {}
+            Err(err) => self.status = format!("{err:#}"),
+        }
+    }
+
+    fn record_use(&mut self, id: i64) {
+        if let (Some(lib), Some(index)) = (&self.library, self.entry_index(id)) {
+            match lib.record_use(id) {
+                Ok(order) => {
+                    self.entries[index].last_used = order;
+                    self.catalog_view.invalidate();
+                }
+                Err(err) => self.status = format!("{err:#}"),
             }
         }
     }
@@ -612,6 +651,7 @@ impl App {
             return;
         }
         self.open_draft(Draft {
+            fields: Default::default(),
             id: None,
             section: self.scope.section().unwrap_or(1),
             kind,
@@ -632,6 +672,7 @@ impl App {
                 draft.title = saved.title;
                 draft.body = saved.body;
                 draft.tags = saved.tags;
+                draft.fields = saved.fields;
                 draft.restored = true;
             }
             Ok(None) => {}
@@ -640,6 +681,7 @@ impl App {
                 return;
             }
         }
+        self.access = Default::default();
         self.secret = Zeroizing::default();
         self.draft = Some(draft);
         self.panel = None;
@@ -649,10 +691,8 @@ impl App {
         let Some(d) = self.draft.as_mut().filter(|d| d.dirty_since.is_some()) else {
             return Ok(());
         };
-        let slot = library::draft_slot(d.id, d.kind);
         let lib = self.library.as_ref().context(msg("error.open_library"))?;
-        lib.keep_draft(&slot, d.section, d.kind, &d.title, &d.body, &d.tags)
-            .context(msg("error.draft_save"))?;
+        lib.keep_draft(d).context(msg("error.draft_save"))?;
         d.dirty_since = None;
         Ok(())
     }
@@ -739,6 +779,7 @@ impl App {
                 self.rendered_markdown.clear();
                 self.preview_truncated = false;
                 self.linked_workflows.clear();
+                self.access = Default::default();
                 self.secret = Zeroizing::new(String::new());
             }
         }
@@ -795,15 +836,27 @@ impl App {
             return;
         }
         let count = ids.len();
+        let permanent = self.scope == Scope::Trash;
+        if !self.flush_draft_now() {
+            return;
+        }
         let result = self
             .library
             .as_mut()
             .context(msg("error.open_library"))
-            .and_then(|lib| lib.delete_entries(&ids));
+            .and_then(|lib| {
+                if permanent {
+                    lib.purge_trash(&ids)
+                } else {
+                    lib.trash_entries(&ids)?;
+                    Ok(Vec::new())
+                }
+            });
         match result {
             Ok(tokens) => {
                 self.queue_deletion(tokens, ctx);
                 if self.selected.is_some_and(|id| ids.contains(&id)) {
+                    self.access = Default::default();
                     self.secret = Zeroizing::default();
                     self.selected = None;
                     self.selected_detail = None;
@@ -822,7 +875,14 @@ impl App {
                 self.deleting.clear();
                 self.selecting = false;
                 self.panel = None;
-                self.status = msg_fmt("status.deleted", &[("count", &count.to_string())]);
+                self.status = msg_fmt(
+                    if permanent {
+                        "status.deleted"
+                    } else {
+                        "trash.moved"
+                    },
+                    &[("count", &count.to_string())],
+                );
                 let r = self.reload();
                 self.report(r);
             }
@@ -1019,11 +1079,13 @@ impl App {
                 },
                 SecretTask::CopyCredential(token, rx) => match rx.try_recv() {
                     Ok(Ok(value)) => {
-                        if !self
-                            .selected_detail
-                            .as_ref()
-                            .is_some_and(|entry| entry.summary.token == token)
-                            || self.draft.is_some()
+                        if !self.selected_detail.as_ref().is_some_and(|entry| {
+                            self.access
+                                .selected
+                                .as_ref()
+                                .unwrap_or(&entry.summary.token)
+                                == &token
+                        }) || self.draft.is_some()
                         {
                             continue;
                         }
@@ -1435,6 +1497,18 @@ impl App {
         }
     }
 
+    fn can_close(&mut self) -> bool {
+        if self.import_job.is_some()
+            || self.export_job.is_some()
+            || self.server_busy()
+            || !self.secret_jobs.is_empty()
+        {
+            self.status = msg("desktop.busy").into();
+            return false;
+        }
+        self.flush_draft_now()
+    }
+
     pub fn show(&mut self, ctx: &egui::Context) {
         if let Some(appearance) = &mut self.appearance {
             appearance.apply(ctx);
@@ -1449,7 +1523,7 @@ impl App {
         self.poll_import();
         self.poll_export();
         self.poll_bulk_refresh();
-        if ctx.input(|i| i.viewport().close_requested()) && !self.flush_draft_now() {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.can_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         self.poll_draft_autosave(ctx);
@@ -1599,9 +1673,12 @@ impl App {
             }
         }
         if self.panel.is_none()
-            && self.palette.is_none()
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F))
         {
+            self.palette = None;
+            if self.scope == Scope::Trash {
+                self.switch_scope(Scope::All);
+            }
             self.focus_search = true;
             if !wide {
                 self.clear_selection();
@@ -1640,7 +1717,10 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(18, 16)),
             )
             .show(ctx, |ui| {
-                if !wide && (self.selected.is_some() || self.draft.is_some()) {
+                if !wide
+                    && self.palette.is_none()
+                    && (self.selected.is_some() || self.draft.is_some())
+                {
                     if ui.button(i18n::tr(lang, "nav.back_to_list")).clicked() {
                         self.clear_selection();
                     }
@@ -1651,12 +1731,42 @@ impl App {
             });
 
         ui::popups::show(self, ctx);
-        ui::palette::show(self, ctx);
     }
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        use crate::launcher::Action;
+        if let Some(service) = self.launcher.clone() {
+            let mut launcher = service.borrow_mut();
+            let action = self.launch_action.take().or_else(|| launcher.next(false));
+            if let Some(error) = launcher.error.take() {
+                self.status = error;
+            }
+            match action {
+                Some(Action::Quit) => {
+                    if self.can_close() {
+                        launcher.quit = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                Some(action @ (Action::Open | Action::Search(_))) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if let Action::Search(token) = action {
+                        if self.library.is_some() {
+                            self.panel = None;
+                            self.palette = Some(ui::palette::PaletteState::open());
+                        }
+                        if let Some(token) = token {
+                            self.report(crate::launcher::activate(frame, token));
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                _ => {}
+            }
+        }
         self.show(ctx);
     }
 
@@ -1874,7 +1984,7 @@ mod ui_tests {
         app.navigate_to(e3, Scope::All, None);
         assert!(app.secret.is_empty());
         // Delete e2 so navigating back skips it and lands on e1 with original scope & kind_filter.
-        app.library.as_mut().unwrap().delete_entries(&[e2])?;
+        app.library.as_mut().unwrap().trash_entries(&[e2])?;
         app.reload()?;
         app.navigate_back();
         assert_eq!(app.selected, Some(e1));
@@ -1995,13 +2105,13 @@ mod ui_tests {
         app.reload()?;
         app.palette = Some(ui::palette::PaletteState::open());
         app.palette.as_mut().unwrap().query = "target".into();
-        let _ = ctx.run(Default::default(), |c| ui::palette::show(&mut app, c));
+        let _ = ctx.run(Default::default(), |c| app.show(c));
         app.library
             .as_mut()
             .unwrap()
             .save_text(None, 1, EntryKind::Note, "unrelated", "", &[])?;
         app.reload()?;
-        let _ = ctx.run(Default::default(), |c| ui::palette::show(&mut app, c));
+        let _ = ctx.run(Default::default(), |c| app.show(c));
         assert_eq!(app.entries[app.palette.unwrap().results[0]].id, id);
         Ok(())
     }
@@ -2118,9 +2228,126 @@ mod ui_tests {
         let second = lib.save_text(None, 1, EntryKind::Credential, "Demo", "", &[])?;
         app.reload()?;
         assert!(app.unique_credential("Demo").is_none());
-        app.library.as_mut().unwrap().delete_entries(&[first])?;
+        app.library.as_mut().unwrap().trash_entries(&[first])?;
         app.reload()?;
         assert_eq!(app.unique_credential("Demo").unwrap().id, second);
+        Ok(())
+    }
+
+    fn press(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        vec![egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]
+    }
+
+    #[test]
+    fn quick_jump_reuses_search_row_and_escape_preserves_catalog() -> Result<()> {
+        let (_dir, mut app) = test_app()?;
+        let ctx = egui::Context::default();
+        appearance::configure(&ctx);
+        let lang = app.lang();
+        let position = |labels: Vec<(String, egui::Pos2)>, key| {
+            labels
+                .iter()
+                .find(|(text, _)| text == i18n::tr(lang, key))
+                .unwrap()
+                .1
+        };
+        let search = position(catalog_frame(&mut app, &ctx, vec![]), "catalog.search_hint");
+        app.query = "existing".into();
+        app.switch_scope(Scope::Favorites);
+        let quick = position(
+            catalog_frame(&mut app, &ctx, press(egui::Key::K, egui::Modifiers::CTRL)),
+            "palette.hint",
+        );
+        assert!((quick.y - search.y).abs() < 1.);
+        assert!((215.0..600.0).contains(&quick.x));
+        catalog_frame(&mut app, &ctx, vec![egui::Event::Text("new".into())]);
+        assert_eq!(app.palette.as_ref().unwrap().query, "new");
+        catalog_frame(
+            &mut app,
+            &ctx,
+            press(egui::Key::Escape, egui::Modifiers::NONE),
+        );
+        assert!(app.palette.is_none());
+        assert_eq!(app.query, "existing");
+        assert_eq!(app.scope, Scope::Favorites);
+        Ok(())
+    }
+
+    #[test]
+    fn recent_tracks_open_and_quick_copy_without_editing() -> Result<()> {
+        let (_dir, mut app) = test_app()?;
+        let ctx = egui::Context::default();
+        let lib = app.library.as_mut().unwrap();
+        let first = lib.save_text(None, 1, EntryKind::Note, "One", "first", &[])?;
+        let second = lib.save_text(None, 1, EntryKind::Note, "Two", "second", &[])?;
+        lib.save_text(None, 1, EntryKind::Note, "Three", "unseen", &[])?;
+        app.reload()?;
+        app.select_entry(first, false);
+        catalog_frame(&mut app, &ctx, press(egui::Key::K, egui::Modifiers::CTRL));
+        app.palette.as_mut().unwrap().query = "Two".into();
+        catalog_frame(
+            &mut app,
+            &ctx,
+            press(egui::Key::Enter, egui::Modifiers::SHIFT),
+        );
+        assert!(app.palette.is_none());
+        assert_eq!(app.selected, Some(first));
+        app.reload()?;
+        app.switch_scope(Scope::Recent);
+        app.refresh_catalog();
+        let ids = app
+            .catalog_view
+            .rows
+            .iter()
+            .map(|&i| app.entries[i].id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [second, first]);
+        Ok(())
+    }
+
+    #[test]
+    fn quick_jump_in_compact_mode_returns_to_unsaved_editor() -> Result<()> {
+        let (_dir, mut app) = test_app()?;
+        let ctx = egui::Context::default();
+        appearance::configure(&ctx);
+        app.new_draft(EntryKind::Note);
+        app.draft.as_mut().unwrap().body = "unsaved".into();
+        let frame = |app: &mut App, events| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(740., 500.),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.show(ctx));
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, press(egui::Key::K, egui::Modifiers::CTRL));
+        frame(&mut app, vec![egui::Event::Text("find".into())]);
+        assert_eq!(app.palette.as_ref().unwrap().query, "find");
+        frame(&mut app, press(egui::Key::Escape, egui::Modifiers::NONE));
+        assert!(app.palette.is_none());
+        assert_eq!(app.draft.as_ref().unwrap().body, "unsaved");
+        Ok(())
+    }
+
+    #[test]
+    fn closing_waits_for_a_pending_keyring_write() -> Result<()> {
+        let (_dir, mut app) = test_app()?;
+        let (sender, receiver) = mpsc::channel();
+        app.secret_jobs.push(SecretTask::SaveCredential(receiver));
+        assert!(!app.can_close());
+        sender.send(Ok(())).unwrap();
+        app.poll_secret(&egui::Context::default());
+        assert!(app.can_close());
         Ok(())
     }
 }

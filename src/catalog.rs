@@ -9,6 +9,8 @@ pub enum Scope {
     #[default]
     All,
     Favorites,
+    Recent,
+    Trash,
     Section(i64),
 }
 
@@ -24,6 +26,8 @@ impl Scope {
         match self {
             Self::All => true,
             Self::Favorites => entry.favorite,
+            Self::Recent => entry.last_used > 0,
+            Self::Trash => false,
             Self::Section(id) => entry.section == id,
         }
     }
@@ -127,28 +131,33 @@ impl Catalog {
                 })
                 .map(|(index, _)| index),
         );
-        match sort {
-            Sort::Updated => self.rows.sort_by(|&a, &b| {
-                entries[b]
-                    .updated_at
-                    .cmp(&entries[a].updated_at)
-                    .then_with(|| entries[b].id.cmp(&entries[a].id))
-            }),
-            Sort::Newest => self.rows.sort_by(|&a, &b| {
-                entries[b]
-                    .created_at
-                    .cmp(&entries[a].created_at)
-                    .then_with(|| entries[b].id.cmp(&entries[a].id))
-            }),
-            Sort::Oldest => self.rows.sort_by(|&a, &b| {
-                entries[a]
-                    .created_at
-                    .cmp(&entries[b].created_at)
-                    .then_with(|| entries[a].id.cmp(&entries[b].id))
-            }),
-            Sort::Title => self
-                .rows
-                .sort_by_cached_key(|&index| entries[index].title.to_lowercase()),
+        if scope == Scope::Recent {
+            self.rows
+                .sort_by_key(|&i| std::cmp::Reverse(entries[i].last_used));
+        } else {
+            match sort {
+                Sort::Updated => self.rows.sort_by(|&a, &b| {
+                    entries[b]
+                        .updated_at
+                        .cmp(&entries[a].updated_at)
+                        .then_with(|| entries[b].id.cmp(&entries[a].id))
+                }),
+                Sort::Newest => self.rows.sort_by(|&a, &b| {
+                    entries[b]
+                        .created_at
+                        .cmp(&entries[a].created_at)
+                        .then_with(|| entries[b].id.cmp(&entries[a].id))
+                }),
+                Sort::Oldest => self.rows.sort_by(|&a, &b| {
+                    entries[a]
+                        .created_at
+                        .cmp(&entries[b].created_at)
+                        .then_with(|| entries[a].id.cmp(&entries[b].id))
+                }),
+                Sort::Title => self
+                    .rows
+                    .sort_by_cached_key(|&index| entries[index].title.to_lowercase()),
+            }
         }
         self.scope = scope;
         self.sort = sort;

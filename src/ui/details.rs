@@ -1,13 +1,13 @@
 use crate::i18n::msg;
 use crate::{
-    app::{App, Draft, PromptFillState, SecretTask},
+    app::{App, PromptFillState},
     appearance,
     catalog::Scope,
     desktop::{self, Picker},
     i18n::{tr, tr_fmt},
     joplin,
     library::asset_path,
-    model::EntryKind,
+    model::{Draft, EntryKind},
     panel::{OpenPanel, Panel},
     prompt, remote,
     table::TableState,
@@ -17,11 +17,12 @@ use anyhow::{Context, Result};
 use eframe::egui::{self, OutputCommand, RichText};
 use egui_commonmark::CommonMarkViewer;
 use std::collections::HashMap;
-use zeroize::Zeroizing;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if app.draft.is_some() {
-        editor::show(app, ui);
+        egui::ScrollArea::vertical()
+            .id_salt("editor-scroll")
+            .show(ui, |ui| editor::show(app, ui));
         return;
     }
 
@@ -66,6 +67,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
 
     if show_toolbar(app, ui, ctx) {
         return;
+    }
+    if let Some(detail) = app
+        .selected_detail
+        .as_ref()
+        .filter(|d| !d.fields.url.is_empty())
+    {
+        let fields = &detail.fields;
+        if let Ok(url) = crate::model::web_url(&fields.url) {
+            ui.horizontal_wrapped(|ui| {
+                ui.hyperlink_to(url.as_str(), url.as_str());
+            });
+        }
     }
     if show_credential_panel(app, ui, ctx) {
         return;
@@ -175,7 +188,9 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
             }
         }
         if kind.is_text() {
-            let copy_label = if kind == EntryKind::Prompt {
+            let copy_label = if kind == EntryKind::Bookmark {
+                tr(lang, "bookmark.copy")
+            } else if kind == EntryKind::Prompt {
                 tr(lang, "details.copy")
             } else {
                 tr(lang, "catalog.copy_text")
@@ -190,6 +205,7 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
                 | EntryKind::Prompt
                 | EntryKind::Joplin
                 | EntryKind::Document
+                | EntryKind::Snippet
                 | EntryKind::Workflow
                 | EntryKind::Table
                 | EntryKind::File
@@ -228,6 +244,7 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
     if open_editor {
         let detail = app.selected_detail.as_ref().unwrap();
         let draft = Draft {
+            fields: detail.fields.clone(),
             id: Some(id),
             section,
             kind,
@@ -242,16 +259,7 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
     }
 
     if copy_text {
-        if let Some(lib) = app.library.as_ref() {
-            match lib.full_entry_text(id) {
-                Ok(Some(text)) => {
-                    ctx.copy_text(text);
-                    app.status = msg("status.text_copied").into();
-                }
-                Ok(None) => {}
-                Err(err) => app.status = format!("{err:#}"),
-            }
-        }
+        app.copy_entry_text(id, ctx);
     }
 
     if refresh_n8n {
@@ -376,49 +384,13 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
 /// Returns `true` when navigation occurred and the caller should stop rendering the previous entry.
 fn show_credential_panel(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
     let lang = app.lang();
-    let token = {
-        let detail = app.selected_detail.as_ref().unwrap();
-        if detail.summary.kind != EntryKind::Credential {
-            return false;
-        }
-        detail.summary.token.clone()
-    };
-
-    ui.separator();
-    ui.label(tr(lang, "details.secret_heading"));
-    let busy = app.has_credential_secret_job();
-    super::secret_field(
-        ui,
-        egui::TextEdit::singleline(&mut *app.secret).hint_text(tr(lang, "details.secret_hint")),
-        !busy,
-    );
-    ui.horizontal_wrapped(|ui| {
-        if ui
-            .add_enabled(
-                !busy && !app.secret.is_empty(),
-                egui::Button::new(tr(lang, "details.save_secret")),
-            )
-            .clicked()
-        {
-            let value = Zeroizing::new(app.secret.as_str().to_owned());
-            app.secret_jobs
-                .push(SecretTask::SaveCredential(desktop::store_secret_async(
-                    token.clone(),
-                    value,
-                    ctx.clone(),
-                )));
-        }
-        if ui
-            .add_enabled(!busy, egui::Button::new(tr(lang, "details.copy_secret")))
-            .clicked()
-        {
-            app.secret_jobs.push(SecretTask::CopyCredential(
-                token.clone(),
-                desktop::read_secret_async(token.clone(), ctx.clone()),
-            ));
-        }
-    });
-
+    if app.selected_detail.as_ref().unwrap().summary.kind != EntryKind::Credential {
+        return false;
+    }
+    egui::ScrollArea::vertical()
+        .id_salt("credentials")
+        .max_height((ui.available_height() * 0.65).max(145.))
+        .show(ui, |ui| super::access::show(app, ui, ctx));
     ui.separator();
     ui.label(tr(lang, "details.linked_workflows"));
     if app.linked_workflows.is_empty() {
@@ -577,6 +549,7 @@ fn default_export_filename(title: &str, kind: EntryKind, asset: Option<&str>) ->
     let stem = if stem.is_empty() { "export" } else { stem };
     let ext = match kind {
         EntryKind::Note | EntryKind::Prompt | EntryKind::Joplin => "md",
+        EntryKind::Snippet => "txt",
         EntryKind::Workflow => "json",
         EntryKind::Table => {
             if asset.is_some_and(|a| a.to_ascii_lowercase().ends_with(".csv")) {
@@ -882,7 +855,11 @@ fn show_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .auto_shrink([false, false])
         .show(ui, |ui| {
             let detail = app.selected_detail.as_ref().unwrap();
-            if kind.supports_markdown() && !app.raw_text_view {
+            if kind == EntryKind::Snippet {
+                use egui_extras::syntax_highlighting::{code_view_ui, CodeTheme};
+                let theme = CodeTheme::from_memory(ctx, ui.style());
+                code_view_ui(ui, &theme, &detail.body, &detail.fields.language);
+            } else if kind.supports_markdown() && !app.raw_text_view {
                 let is_joplin = kind == EntryKind::Joplin;
                 let source = if is_joplin {
                     app.rendered_markdown.as_str()

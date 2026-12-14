@@ -1068,7 +1068,8 @@ mod tests {
         assert!(!html.contains(&format!(":/{upper_res}")));
 
         // Deleting the last Joplin note cleans both the preview file and the staged archive folder.
-        lib.delete_entries(&[entry_id])?;
+        lib.trash_entries(&[entry_id])?;
+        lib.purge_trash(&[entry_id])?;
         assert!(!preview_path.exists());
         assert_eq!(fs::read_dir(lib.root.join("files"))?.count(), 0);
         cleanup_html_previews(&lib.root);

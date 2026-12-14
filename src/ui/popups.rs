@@ -20,7 +20,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let bounds = open.draw(ctx, |ui| match open.kind {
         Panel::Add => {
             ui.label(RichText::new(tr(lang, "popup.create")).small());
-            for kind in [EntryKind::Note, EntryKind::Credential] {
+            for kind in [
+                EntryKind::Note,
+                EntryKind::Credential,
+                EntryKind::Bookmark,
+                EntryKind::Snippet,
+            ] {
                 if ui.button(kind.label(lang)).clicked() {
                     app.new_draft(kind);
                 }
@@ -70,6 +75,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 crate::i18n::set_message_language(app.lang());
                 let r = chosen_lang.save_default();
                 app.report(r);
+            }
+            if let Some(launcher) = &app.launcher {
+                launcher.borrow_mut().settings(ui);
             }
             if app.library.is_some() {
                 ui.separator();
@@ -177,7 +185,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     return;
                 }
                 let deleted_id = app.scope.section();
-                let result = (|| -> Result<Vec<String>> {
+                let result = (|| -> Result<()> {
                     let id = deleted_id.context(tr(lang, "error.section_missing"))?;
                     app.library
                         .as_mut()
@@ -185,8 +193,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         .delete_section(id, delete_entries)
                 })();
                 match result {
-                    Ok(tokens) => {
-                        app.queue_deletion(tokens, ctx);
+                    Ok(()) => {
                         if let (Some(did), Some(d)) = (deleted_id, app.draft.as_mut()) {
                             if d.section == did {
                                 if delete_entries && d.id.is_some() {
@@ -252,15 +259,32 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 )
             });
             ui.label(
-                RichText::new(tr(lang, "popup.delete_warning"))
-                    .small()
-                    .weak(),
+                RichText::new(tr(
+                    lang,
+                    if app.scope == Scope::Trash {
+                        "popup.delete_warning"
+                    } else {
+                        "trash.confirm"
+                    },
+                ))
+                .small()
+                .weak(),
             );
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(
                         !app.has_credential_secret_job(),
-                        appearance::danger_button(ui, tr(lang, "popup.delete")),
+                        appearance::danger_button(
+                            ui,
+                            tr(
+                                lang,
+                                if app.scope == Scope::Trash {
+                                    "popup.delete"
+                                } else {
+                                    "trash.move"
+                                },
+                            ),
+                        ),
                     )
                     .clicked()
                 {

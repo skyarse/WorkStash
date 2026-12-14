@@ -12,6 +12,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let lang = app.lang();
     let title = match app.scope {
         Scope::All => tr(lang, "nav.all"),
+        Scope::Recent => tr(lang, "nav.recent"),
+        Scope::Trash => tr(lang, "nav.trash"),
         Scope::Favorites => tr(lang, "nav.favorites"),
         Scope::Section(id) => app
             .sections
@@ -29,6 +31,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .truncate();
         ui.add_sized([(ui.available_width() - 126.).max(40.), 34.], header)
             .on_hover_text(&title);
+        if app.scope == Scope::Trash {
+            return;
+        }
         let button = ui.add_sized(
             [112., 34.],
             appearance::primary_button(ui, tr(lang, "catalog.add")),
@@ -54,19 +59,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         });
     }
 
+    if app.palette.is_some() {
+        super::palette::show(app, ui);
+        return;
+    }
+    if app.scope == Scope::Trash {
+        trash(app, ui);
+        return;
+    }
     ui.horizontal(|ui| {
-        let input = ui
-            .scope(|ui| {
-                ui.visuals_mut().widgets.inactive.bg_stroke = ui.visuals().window_stroke;
-                ui.add_sized(
-                    [(ui.available_width() - 36.).max(70.), 33.],
-                    egui::TextEdit::singleline(&mut app.query)
-                        .hint_text(tr(lang, "catalog.search_hint"))
-                        .background_color(ui.visuals().window_fill)
-                        .margin(egui::vec2(10., 6.)),
-                )
-            })
-            .inner;
+        let input = search_input(
+            ui,
+            &mut app.query,
+            "catalog-search",
+            tr(lang, "catalog.search_hint"),
+        );
         if app.focus_search {
             input.request_focus();
             app.focus_search = false;
@@ -107,13 +114,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        egui::ComboBox::from_id_salt("catalog-sort")
-            .selected_text(app.sort.label_for(lang))
-            .show_ui(ui, |ui| {
-                for order in Sort::OPTIONS {
-                    ui.selectable_value(&mut app.sort, order, order.label_for(lang));
-                }
-            });
+        if app.scope == Scope::Recent {
+            ui.weak(tr(lang, "recent.order"));
+        } else {
+            egui::ComboBox::from_id_salt("catalog-sort")
+                .selected_text(app.sort.label_for(lang))
+                .show_ui(ui, |ui| {
+                    for order in Sort::OPTIONS {
+                        ui.selectable_value(&mut app.sort, order, order.label_for(lang));
+                    }
+                });
+        }
         if ui
             .selectable_label(app.selecting, tr(lang, "catalog.select"))
             .clicked()
@@ -184,6 +195,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if count == 0 {
         let message = if !app.query.trim().is_empty() || app.tag_filter.is_some() {
             tr(lang, "catalog.empty_search")
+        } else if app.scope == Scope::Recent {
+            tr(lang, "recent.empty")
         } else if app.scope == Scope::Favorites {
             tr(lang, "catalog.empty_favorites")
         } else {
@@ -282,19 +295,76 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.toggle_favorite(idx);
     }
     if let Some(id) = copy_body_id {
-        if let Some(lib) = app.library.as_ref() {
-            match lib.full_entry_text(id) {
-                Ok(Some(text)) => {
-                    ui.ctx().copy_text(text);
-                    app.status = tr(lang, "status.text_copied").into();
-                }
-                Ok(None) => {}
-                Err(err) => app.status = format!("{err:#}"),
-            }
-        }
+        app.copy_entry_text(id, ui.ctx());
     }
     if let Some((id, anchor)) = delete_one {
         app.deleting = vec![id];
         app.panel = Some(crate::panel::OpenPanel::at(Panel::DeleteEntries, &anchor));
+    }
+}
+
+pub(super) fn search_input(
+    ui: &mut egui::Ui,
+    query: &mut String,
+    id: &str,
+    hint: &str,
+) -> egui::Response {
+    ui.scope(|ui| {
+        ui.visuals_mut().widgets.inactive.bg_stroke = ui.visuals().window_stroke;
+        ui.add_sized(
+            [(ui.available_width() - 36.).max(70.), 33.],
+            egui::TextEdit::singleline(query)
+                .id_salt(id)
+                .hint_text(hint)
+                .background_color(ui.visuals().window_fill)
+                .margin(egui::vec2(10., 6.)),
+        )
+    })
+    .inner
+}
+
+fn trash(app: &mut App, ui: &mut egui::Ui) {
+    let lang = app.lang();
+    ui.weak(tr(
+        lang,
+        if app.trash.is_empty() {
+            "trash.empty"
+        } else {
+            "trash.hint"
+        },
+    ));
+    let mut restore = None;
+    egui::ScrollArea::vertical()
+        .id_salt("trash")
+        .show(ui, |ui| {
+            for (id, title) in &app.trash {
+                ui.push_id(*id, |ui| {
+                    ui.strong(title);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.button(tr(lang, "trash.restore")).clicked() {
+                            restore = Some(*id);
+                        }
+                        let button = ui.add(appearance::danger_button(ui, tr(lang, "trash.purge")));
+                        if button.clicked() {
+                            app.deleting = vec![*id];
+                            app.panel =
+                                Some(crate::panel::OpenPanel::at(Panel::DeleteEntries, &button));
+                        }
+                    });
+                    ui.separator();
+                });
+            }
+        });
+    if let Some(id) = restore {
+        let r = app
+            .library
+            .as_ref()
+            .unwrap()
+            .restore(id)
+            .and_then(|_| app.reload());
+        if r.is_ok() {
+            app.status = tr(lang, "trash.restored").into();
+        }
+        app.report(r);
     }
 }

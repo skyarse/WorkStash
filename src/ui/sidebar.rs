@@ -7,7 +7,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     ui.label(RichText::new("WorkStash").size(23.).strong());
     ui.add_space(13.);
-    for (scope, key) in [(Scope::All, "nav.all"), (Scope::Favorites, "nav.favorites")] {
+    for (scope, key) in [
+        (Scope::All, "nav.all"),
+        (Scope::Favorites, "nav.favorites"),
+        (Scope::Recent, "nav.recent"),
+        (Scope::Trash, "nav.trash"),
+    ] {
         if navigation_button(
             ui,
             app.scope == scope && app.tag_filter.is_none(),
@@ -80,6 +85,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             });
     }
     if let Some(tag) = toggle_tag {
+        if app.scope == Scope::Trash {
+            app.switch_scope(Scope::All);
+        }
         if app
             .tag_filter
             .as_deref()
