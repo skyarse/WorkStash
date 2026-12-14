@@ -36,6 +36,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ("popup.import_file", Picker::File),
                 ("popup.import_folder", Picker::Folder),
                 ("popup.import_joplin", Picker::Joplin),
+                ("import.folder", Picker::NotebookFolder),
             ] {
                 if ui
                     .add_enabled(
@@ -56,6 +57,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
         }
         Panel::Settings => {
+            if app.library.is_some() {
+                super::organize::template(app, ui);
+                ui.separator();
+            }
             if let Some(a) = &mut app.appearance {
                 let r = a.settings(ui, lang);
                 app.report(r);
@@ -105,6 +110,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             };
             ui.label(tr(lang, "popup.section_name"));
             let input = ui.text_edit_singleline(&mut app.section_name);
+            super::organize::style_settings(app, ui);
             let button = ui.add_enabled(
                 !app.section_name.trim().is_empty(),
                 appearance::primary_button(ui, label),
@@ -113,18 +119,22 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 || (input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
             {
                 let result = (|| -> Result<()> {
-                    let library = app.library.as_ref().unwrap();
-                    let id = if rename {
-                        let id = app
-                            .scope
-                            .section()
-                            .context(tr(lang, "error.section_missing"))?;
-                        library.rename_section(id, &app.section_name)?;
-                        id
+                    let target = if rename {
+                        Some(
+                            app.scope
+                                .section()
+                                .context(tr(lang, "error.section_missing"))?,
+                        )
                     } else {
-                        library.add_section(&app.section_name)?
+                        None
                     };
-                    app.sections = library.sections()?;
+                    let id = app.library.as_mut().unwrap().configure_section(
+                        target,
+                        &app.section_name,
+                        &app.workspace.edit,
+                    )?;
+                    app.reload()?;
+                    app.workspace.expand(id);
                     if !rename {
                         app.switch_scope(Scope::Section(id));
                     }

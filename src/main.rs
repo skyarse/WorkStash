@@ -13,6 +13,7 @@ mod prompt;
 mod remote;
 mod table;
 mod ui;
+mod workspace;
 
 use app::App;
 use eframe::egui;

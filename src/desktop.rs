@@ -15,6 +15,7 @@ pub enum Picker {
     File,
     Folder,
     Joplin,
+    NotebookFolder,
     Library,
     ExportSkill(i64),
     BackupLibrary,
@@ -30,9 +31,13 @@ pub fn choose_async(picker: Picker, ctx: egui::Context) -> mpsc::Receiver<Option
             Picker::File => dialog.set_title(msg("picker.file")).pick_file(),
             Picker::Folder => dialog.set_title(msg("picker.folder")).pick_folder(),
             Picker::Library => dialog.set_title(msg("picker.library")).pick_folder(),
+            Picker::NotebookFolder => dialog.set_title(msg("import.folder")).pick_folder(),
             Picker::Joplin => dialog
                 .set_title(msg("picker.joplin"))
-                .add_filter(msg("picker.jex_filter"), &["jex", "JEX"])
+                .add_filter(
+                    msg("picker.jex_filter"),
+                    &["jex", "JEX", "md", "markdown", "html", "htm", "MD", "HTML"],
+                )
                 .pick_file(),
             Picker::ExportSkill(_) => dialog.set_title(msg("picker.skill")).pick_folder(),
             Picker::BackupLibrary => dialog

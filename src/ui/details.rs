@@ -15,10 +15,11 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use eframe::egui::{self, OutputCommand, RichText};
-use egui_commonmark::CommonMarkViewer;
+
 use std::collections::HashMap;
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
+    super::organize::tabs(app, ui);
     if app.draft.is_some() {
         egui::ScrollArea::vertical()
             .id_salt("editor-scroll")
@@ -79,6 +80,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 ui.hyperlink_to(url.as_str(), url.as_str());
             });
         }
+    }
+    if super::organize::links(app, ui) {
+        return;
     }
     if show_credential_panel(app, ui, ctx) {
         return;
@@ -589,24 +593,29 @@ fn show_revisions(app: &mut App, ui: &mut egui::Ui) {
         ))
         .default_open(false)
         .show(ui, |ui| {
-            for rev in &detail.revisions {
-                ui.horizontal_wrapped(|ui| {
-                    let ts = format_utc_timestamp(rev.created_at);
-                    let label = if rev.diff_summary.is_empty() {
-                        format!("{ts} · {}", rev.title)
-                    } else {
-                        format!("{ts} · {} · {}", rev.title, rev.diff_summary)
-                    };
-                    ui.label(
-                        RichText::new(label)
-                            .small()
-                            .color(appearance::secondary_text(ui)),
-                    );
-                    if ui.small_button(tr(lang, "details.rollback")).clicked() {
-                        rollback_id = Some((entry_id, rev.id));
+            egui::ScrollArea::vertical()
+                .id_salt(("versions", entry_id))
+                .max_height(155.)
+                .show(ui, |ui| {
+                    for rev in &detail.revisions {
+                        ui.horizontal_wrapped(|ui| {
+                            let ts = format_utc_timestamp(rev.created_at);
+                            let label = if rev.diff_summary.is_empty() {
+                                format!("{ts} · {}", rev.title)
+                            } else {
+                                format!("{ts} · {} · {}", rev.title, rev.diff_summary)
+                            };
+                            ui.label(
+                                RichText::new(label)
+                                    .small()
+                                    .color(appearance::secondary_text(ui)),
+                            );
+                            if ui.small_button(tr(lang, "details.rollback")).clicked() {
+                                rollback_id = Some((entry_id, rev.id));
+                            }
+                        });
                     }
                 });
-            }
         });
     }
     if let Some((entry_id, rev_id)) = rollback_id {
@@ -614,7 +623,7 @@ fn show_revisions(app: &mut App, ui: &mut egui::Ui) {
             .library
             .as_mut()
             .unwrap()
-            .rollback_revision(entry_id, rev_id)
+            .restore_version(entry_id, rev_id)
             .and_then(|()| app.reload());
         if res.is_ok() {
             app.status = msg("status.rolled_back").into();
@@ -866,7 +875,14 @@ fn show_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 } else {
                     detail.body.as_str()
                 };
-                CommonMarkViewer::new().show(ui, &mut app.markdown_cache, source);
+                super::rich::Reader {
+                    lang,
+                    lib: app.library.as_ref().unwrap(),
+                    meta: detail.joplin.as_ref(),
+                    cache: &mut app.markdown_cache,
+                    images: &mut app.images,
+                }
+                .show(ui, source);
 
                 // Intercept `joplin://<32hex>` links so they navigate inside WorkStash instead of OS browser.
                 if is_joplin {

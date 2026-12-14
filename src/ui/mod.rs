@@ -2,8 +2,11 @@ pub mod access;
 pub mod catalog;
 pub mod details;
 pub mod editor;
+pub mod import_preview;
+pub mod organize;
 pub mod palette;
 pub mod popups;
+pub mod rich;
 pub mod server;
 pub mod sidebar;
 

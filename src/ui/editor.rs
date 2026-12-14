@@ -152,40 +152,62 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
     }
-    ui.label(if d.kind == EntryKind::Snippet {
-        tr(lang, "snippet.code")
-    } else if d.kind == EntryKind::Bookmark {
-        tr(lang, "editor.description")
-    } else if d.kind == EntryKind::Credential {
-        tr(lang, "editor.body_credential")
+    if crate::workspace::versioned(d.kind) {
+        let meta = app
+            .selected_detail
+            .as_ref()
+            .filter(|e| Some(e.summary.id) == d.id)
+            .and_then(|e| e.joplin.as_ref());
+        changed |= app
+            .editor
+            .edit(
+                ui,
+                d,
+                lang,
+                app.library.as_ref().unwrap(),
+                &mut app.images,
+                meta,
+            )
+            .unwrap_or_else(|err| {
+                app.status = format!("{err:#}");
+                false
+            });
     } else {
-        tr(lang, "editor.body_markdown")
-    });
-
-    let editor_height = (ui.available_height() - 54.).max(62.);
-    egui::ScrollArea::vertical()
-        .id_salt("editor-body")
-        .max_height(editor_height)
-        .show(ui, |ui| {
-            changed |= ui
-                .add_sized(
-                    [ui.available_width(), editor_height],
-                    egui::TextEdit::multiline(&mut d.body)
-                        .desired_width(f32::INFINITY)
-                        .code_editor(),
-                )
-                .changed();
+        ui.label(if d.kind == EntryKind::Snippet {
+            tr(lang, "snippet.code")
+        } else if d.kind == EntryKind::Bookmark {
+            tr(lang, "editor.description")
+        } else if d.kind == EntryKind::Credential {
+            tr(lang, "editor.body_credential")
+        } else {
+            tr(lang, "editor.body_markdown")
         });
 
+        let editor_height = (ui.available_height() - 54.).max(62.);
+        egui::ScrollArea::vertical()
+            .id_salt("editor-body")
+            .max_height(editor_height)
+            .show(ui, |ui| {
+                changed |= ui
+                    .add_sized(
+                        [ui.available_width(), editor_height],
+                        egui::TextEdit::multiline(&mut d.body)
+                            .desired_width(f32::INFINITY)
+                            .code_editor(),
+                    )
+                    .changed();
+            });
+    }
     if changed {
         d.dirty_since = Some(Instant::now());
     }
 
     ui.add_space(6.);
-    let mut save_clicked = false;
+    let mut save_clicked = ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
+        && !d.title.trim().is_empty();
     let mut cancel_clicked = false;
     ui.horizontal_wrapped(|ui| {
-        save_clicked = ui
+        save_clicked |= ui
             .add_enabled(
                 !d.title.trim().is_empty(),
                 appearance::primary_button(ui, tr(lang, "editor.save")),

@@ -17,7 +17,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA_VERSION: i32 = 6;
+const SCHEMA_VERSION: i32 = 7;
 pub const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_IMPORT_FILES: usize = 10_000;
 pub const PREVIEW_LIMIT: usize = 64 * 1024;
@@ -66,6 +66,7 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    #[cfg(test)]
     pub fn add_section(&self, name: &str) -> Result<i64> {
         let name = name.trim();
         ensure!(!name.is_empty(), msg("error.section_name"));
@@ -73,21 +74,6 @@ impl Library {
             .execute("INSERT INTO sections(name) VALUES(?)", [name])
             .context(msg("error.section_create"))?;
         Ok(self.db.last_insert_rowid())
-    }
-
-    pub fn rename_section(&self, id: i64, name: &str) -> Result<()> {
-        let name = name.trim();
-        ensure!(!name.is_empty(), msg("error.section_name"));
-        ensure!(id != 1, msg("error.rename_inbox"));
-        let affected = self
-            .db
-            .execute(
-                "UPDATE sections SET name = ? WHERE id = ?",
-                params![name, id],
-            )
-            .context(msg("error.section_rename"))?;
-        ensure!(affected == 1, msg("error.section_missing"));
-        Ok(())
     }
 
     pub fn delete_section(&mut self, id: i64, trash_entries: bool) -> Result<()> {
@@ -102,6 +88,7 @@ impl Library {
         if trash_entries {
             trash_tx(&tx, &entry_ids)?;
         }
+        crate::workspace::promote_children(&tx, id)?;
         let affected = tx.execute("DELETE FROM sections WHERE id = ?", [id])?;
         ensure!(affected == 1, msg("error.section_missing"));
         tx.execute("UPDATE drafts SET section = 1 WHERE section = ?", [id])?;
@@ -296,6 +283,8 @@ impl Library {
         };
         let revisions = if matches!(summary.kind, EntryKind::Workflow | EntryKind::Table) {
             self.entry_revisions(id)?
+        } else if crate::workspace::versioned(summary.kind) {
+            self.history(id)?
         } else {
             Vec::new()
         };
@@ -309,6 +298,7 @@ impl Library {
             Vec::new()
         };
         Ok(Some(EntryDetail {
+            related: self.related(id)?,
             fields: serde_json::from_str(&raw_fields)?,
             secrets,
             summary,
@@ -462,6 +452,46 @@ impl Library {
         Ok(())
     }
 
+    fn export_markdown(&self, id: i64, dest: &Path, text: &str) -> Result<()> {
+        use base64::{engine::general_purpose::STANDARD, write::EncoderWriter};
+        let mut file =
+            tempfile::NamedTempFile::new_in(dest.parent().context(msg("error.destination"))?)?;
+        let mut images = self
+            .db
+            .prepare("SELECT data FROM note_images WHERE entry=? AND key=?")?;
+        let mut rest = text;
+        let mut written = text.len() as u64;
+        for (start, prefix) in text.match_indices("](workstash-image:") {
+            let tail = &text[start + prefix.len()..];
+            let Some(key) = tail
+                .get(..32)
+                .filter(|_| tail.as_bytes().get(32) == Some(&b')'))
+            else {
+                continue;
+            };
+            if !key.bytes().all(|v| v.is_ascii_hexdigit()) {
+                continue;
+            }
+            let Some(bytes) = images
+                .query_row(params![id, key], |r| r.get::<_, Vec<u8>>(0))
+                .optional()?
+            else {
+                continue;
+            };
+            written += (bytes.len() as u64).div_ceil(3) * 4;
+            ensure!(written <= MAX_IMPORT_BYTES, msg("rich.export_limit"));
+            file.write_all(&text.as_bytes()[text.len() - rest.len()..start])?;
+            file.write_all(b"](data:image/png;base64,")?;
+            let mut writer = EncoderWriter::new(&mut file, &STANDARD);
+            writer.write_all(&bytes)?;
+            writer.finish()?;
+            rest = &tail[32..];
+        }
+        file.write_all(rest.as_bytes())?;
+        file.persist(dest)?;
+        Ok(())
+    }
+
     pub fn export_entry_file(&self, id: i64, dest: &Path) -> Result<()> {
         let parent = dest.parent().context(msg("error.destination"))?;
         ensure!(parent.is_dir(), msg("error.folder"));
@@ -489,7 +519,11 @@ impl Library {
                 | EntryKind::Snippet
         ) {
             let text = self.full_entry_text(id)?.context(msg("error.text"))?;
-            crate::app::write_atomic(dest, text.as_bytes())?;
+            if text.contains("](workstash-image:") {
+                self.export_markdown(id, dest, &text)?;
+            } else {
+                crate::app::write_atomic(dest, text.as_bytes())?;
+            }
         } else if let Some(rel) = asset {
             let src = asset_path(&self.root, &rel)?;
             ensure!(src.is_file(), msg("error.single_file"));
@@ -701,7 +735,7 @@ impl Library {
         Ok(self
             .db
             .query_row(
-                "SELECT entry_id FROM joplin_items WHERE batch = ? AND item = ? AND kind = 1 AND entry_id IN (SELECT id FROM entries WHERE trashed_at IS NULL)",
+                "SELECT entry_id FROM joplin_items WHERE item = ?2 AND kind = 1 AND entry_id IN (SELECT id FROM entries WHERE trashed_at IS NULL) ORDER BY batch=?1 DESC, rowid DESC LIMIT 1",
                 params![batch, item_id.to_ascii_lowercase()],
                 |r| r.get::<_, Option<i64>>(0),
             )
@@ -734,7 +768,8 @@ impl Library {
         let row = self
             .db
             .query_row(
-                "SELECT batch, props FROM joplin_items WHERE entry_id = ?",
+                "SELECT j.batch,j.props FROM joplin_items j JOIN entries e ON e.id=j.entry_id
+                 WHERE j.entry_id=? ORDER BY (e.source='joplin:' || j.batch || ':' || j.item) DESC,j.rowid DESC LIMIT 1",
                 [entry_id],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
@@ -897,8 +932,10 @@ impl Library {
     }
 
     pub fn discard_draft(&self, slot: &str) -> Result<()> {
-        self.db
-            .execute("DELETE FROM drafts WHERE slot = ?", [slot])?;
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute("DELETE FROM note_images WHERE slot=?", [slot])?;
+        tx.execute("DELETE FROM drafts WHERE slot = ?", [slot])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -961,6 +998,9 @@ impl Library {
                     | (EntryKind::Joplin, EntryKind::Joplin)
             );
             ensure!(allowed, msg("error.entry"));
+            if crate::workspace::versioned(kind) {
+                crate::workspace::snapshot(&tx, id, title, body, false)?;
+            }
             tx.execute(
                 "UPDATE entries SET title = ?, body = ?, section = ?, kind = ?, updated_at = ?
                  WHERE id = ?",
@@ -986,6 +1026,11 @@ impl Library {
         );
         upsert_fts_row(&tx, saved, title, &indexed, &clean_tags)?;
         let slot = draft_slot(id, kind);
+        tx.execute(
+            "UPDATE note_images SET entry=?,slot=NULL WHERE slot=? AND instr(?,key)>0",
+            params![saved, slot, body],
+        )?;
+        tx.execute("DELETE FROM note_images WHERE slot=?", [&slot])?;
         tx.execute("DELETE FROM drafts WHERE slot = ?", [slot])?;
         tx.commit()?;
         Ok(saved)
@@ -1399,17 +1444,15 @@ fn delete_entries_tx(tx: &Transaction<'_>, ids: &[i64]) -> Result<DeleteCleanup>
                 cleanup.assets_to_remove.push(rev_asset?);
             }
         }
-        if let Some(batch) = tx
-            .query_row(
-                "SELECT batch FROM joplin_items WHERE entry_id = ?",
-                [id],
-                |r| r.get::<_, String>(0),
-            )
-            .optional()?
-        {
-            affected_batches.insert(batch);
+        let mut batches = tx.prepare("SELECT batch FROM joplin_items WHERE entry_id=?")?;
+        for batch in batches.query_map([id], |r| r.get::<_, String>(0))? {
+            affected_batches.insert(batch?);
         }
         delete_fts_row(tx, id)?;
+        tx.execute(
+            "DELETE FROM note_images WHERE slot=?",
+            [format!("edit/{id}")],
+        )?;
         tx.execute("DELETE FROM drafts WHERE slot = ?", [format!("edit/{id}")])?;
         tx.execute("DELETE FROM entries WHERE id = ?", [id])?;
     }
@@ -1486,7 +1529,7 @@ pub fn replace_entry_tags_tx(tx: &Transaction<'_>, entry_id: i64, tags: &[String
     Ok(())
 }
 
-fn load_entry_tags(db: &Connection, entry_id: i64) -> Result<Vec<String>> {
+pub(crate) fn load_entry_tags(db: &Connection, entry_id: i64) -> Result<Vec<String>> {
     let mut stmt = db.prepare("SELECT tag FROM entry_tags WHERE entry_id = ? ORDER BY tag")?;
     let rows = stmt.query_map([entry_id], |r| r.get::<_, String>(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1655,7 +1698,8 @@ fn migrate(db: &mut Connection, root: &Path, version: i32) -> Result<()> {
         "CREATE INDEX IF NOT EXISTS idx_entries_last_used ON entries(last_used);
          CREATE INDEX IF NOT EXISTS idx_trash ON entries(trashed_at) WHERE trashed_at IS NOT NULL;",
     )?;
-    if version == 5 {
+    crate::workspace::migrate(&tx)?;
+    if version >= 5 {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         return Ok(tx.commit()?);
     }

@@ -14,6 +14,7 @@ const CHOICES: [(ThemePreference, &str, &str); 3] = [
 ];
 
 pub fn configure(ctx: &egui::Context) {
+    crate::ui::rich::fonts(ctx);
     ctx.all_styles_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8., 7.);
         style.spacing.button_padding = egui::vec2(10., 5.);

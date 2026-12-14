@@ -208,6 +208,7 @@ pub struct EntryRevision {
 
 #[derive(Clone, Debug)]
 pub struct EntryDetail {
+    pub related: Vec<i64>,
     pub fields: EntryFields,
     pub secrets: Vec<(String, String)>,
     pub summary: EntrySummary,

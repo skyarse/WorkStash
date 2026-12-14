@@ -193,6 +193,7 @@ pub struct App {
     pub entries: Vec<EntrySummary>,
     pub trash: Vec<(i64, String)>,
     pub access: ui::access::AccessState,
+    pub workspace: crate::workspace::Workspace,
     pub sections: Vec<(i64, String)>,
     pub tags: Vec<(String, usize)>,
     pub n8n_profiles: Vec<N8nProfile>,
@@ -210,6 +211,8 @@ pub struct App {
     pub section_name: String,
     pub new_tag_input: String,
     pub palette: Option<ui::palette::PaletteState>,
+    pub editor: ui::rich::Editor,
+    pub images: ui::rich::Images,
     pub draft: Option<Draft>,
     pub secret: Zeroizing<String>,
     pending_cleanup: bool,
@@ -219,6 +222,7 @@ pub struct App {
     pub prompt_fill: Option<PromptFillState>,
     pub picker_job: Option<PickerJob>,
     pub import_job: Option<ImportJob>,
+    pub preview: Option<import::Decision>,
     pub export_job: Option<mpsc::Receiver<Result<String>>>,
     pub bulk_refresh_job: Option<BulkRefreshJob>,
     pub status: String,
@@ -247,6 +251,7 @@ impl Default for App {
             entries: Vec::new(),
             trash: Vec::new(),
             access: Default::default(),
+            workspace: Default::default(),
             sections: Vec::new(),
             tags: Vec::new(),
             n8n_profiles: Vec::new(),
@@ -264,6 +269,8 @@ impl Default for App {
             section_name: String::new(),
             new_tag_input: String::new(),
             palette: None,
+            editor: Default::default(),
+            images: Default::default(),
             draft: None,
             secret: Zeroizing::new(String::new()),
             pending_cleanup: false,
@@ -273,6 +280,7 @@ impl Default for App {
             prompt_fill: None,
             picker_job: None,
             import_job: None,
+            preview: None,
             export_job: None,
             bulk_refresh_job: None,
             status: String::new(),
@@ -309,6 +317,8 @@ impl App {
         let entries = lib.entry_summaries()?;
         let trash = lib.trash()?;
         let sections = lib.sections()?;
+        let mut workspace = crate::workspace::Workspace::default();
+        workspace.refresh(&lib.db)?;
         let tags = lib.all_tags()?;
         let n8n_profiles = lib.n8n_profiles()?;
         let imported_sources = lib.imported_sources()?;
@@ -319,6 +329,9 @@ impl App {
         self.library = Some(lib);
         self.entries = entries;
         self.trash = trash;
+        self.workspace = workspace;
+        self.images = Default::default();
+        self.editor.start(false);
         self.sections = sections;
         self.tags = tags;
         self.n8n_profiles = n8n_profiles;
@@ -391,6 +404,7 @@ impl App {
     pub fn reload(&mut self) -> Result<()> {
         let lib = self.library.as_ref().context(msg("error.open_library"))?;
         self.sections = lib.sections()?;
+        self.workspace.refresh(&lib.db)?;
         let entries = lib.entry_summaries()?;
         let trash = lib.trash()?;
         if let Some(palette) = &mut self.palette {
@@ -402,6 +416,9 @@ impl App {
             palette.last_query = None;
             palette.results.clear();
         }
+        self.workspace
+            .tabs
+            .retain(|id| entries.iter().any(|e| e.id == *id));
         self.entries = entries;
         self.trash = trash;
         self.catalog_view.invalidate();
@@ -431,6 +448,15 @@ impl App {
     }
 
     pub fn import(&mut self, paths: Vec<PathBuf>, ctx: &egui::Context) -> Result<()> {
+        self.import_paths(paths, false, ctx)
+    }
+    fn import_paths(
+        &mut self,
+        paths: Vec<PathBuf>,
+        notebook: bool,
+        ctx: &egui::Context,
+    ) -> Result<()> {
+        self.try_flush_draft()?;
         if paths.is_empty() {
             return Ok(());
         }
@@ -438,10 +464,11 @@ impl App {
         let lib = self.library.as_ref().context(msg("error.open_library"))?;
         let parent = lib.root.parent().context(msg("error.library_folder"))?;
         self.status.clear();
-        self.import_job = Some(ImportJob::start(
+        self.import_job = Some(ImportJob::launch(
             parent.to_owned(),
             self.scope.section().unwrap_or(1),
             paths,
+            notebook,
             ctx.clone(),
         ));
         Ok(())
@@ -683,6 +710,10 @@ impl App {
         }
         self.access = Default::default();
         self.secret = Zeroizing::default();
+        let html = self.selected_detail.as_ref().is_some_and(|e| {
+            Some(e.summary.id) == draft.id && e.joplin.as_ref().is_some_and(|j| j.is_html)
+        });
+        self.editor.start(html);
         self.draft = Some(draft);
         self.panel = None;
     }
@@ -757,6 +788,11 @@ impl App {
             self.search_hits.as_ref(),
         ) {
             return;
+        }
+        if self.scope != Scope::Recent && !self.workspace.pinned.is_empty() {
+            self.catalog_view
+                .rows
+                .sort_by_key(|&i| !self.workspace.pinned.contains(&self.entries[i].id));
         }
         if !self.marked.is_empty() {
             let visible: BTreeSet<_> = self
@@ -1042,7 +1078,10 @@ impl App {
                 self.picker_job = None;
                 let res = match kind {
                     Picker::Library => self.apply_library_path(path),
-                    Picker::File | Picker::Folder | Picker::Joplin => self.import(vec![path], ctx),
+                    Picker::File | Picker::Folder => self.import(vec![path], ctx),
+                    Picker::Joplin | Picker::NotebookFolder => {
+                        self.import_paths(vec![path], true, ctx)
+                    }
                     Picker::ExportSkill(entry_id) => self.start_export_skill(entry_id, path, ctx),
                     Picker::BackupLibrary => self.start_backup_library(path, ctx),
                     Picker::ExportEntry { id, .. } => self.start_export_entry(id, path, ctx),
@@ -1402,6 +1441,10 @@ impl App {
         };
         let result = loop {
             match job.updates.try_recv() {
+                Ok(import::Update::Preview(preview)) => {
+                    self.preview = Some(preview);
+                    return;
+                }
                 Ok(import::Update::Progress(done)) => job.done = done,
                 Ok(import::Update::Finished(result)) => break result,
                 Err(mpsc::TryRecvError::Empty) => return,
@@ -1663,6 +1706,10 @@ impl App {
             self.report(r);
         }
 
+        if self.preview.is_some() {
+            ui::import_preview::show(self, ctx);
+            return;
+        }
         let wide = ctx.screen_rect().width() >= 920.;
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K)) {
             if self.palette.is_some() {
@@ -1685,6 +1732,37 @@ impl App {
             }
         }
 
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F11)) {
+            self.workspace.focus = !self.workspace.focus;
+        }
+        if self.selected.is_none() && self.draft.is_none() {
+            self.workspace.focus = false;
+        }
+        if self.workspace.focus
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.workspace.focus = false;
+        }
+        if self.palette.is_some() || self.focus_search {
+            self.workspace.focus = false;
+        }
+        if self.workspace.focus != self.workspace.fullscreen {
+            self.workspace.fullscreen = self.workspace.focus;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.workspace.focus));
+        }
+        if self.workspace.focus {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let pad = ((ui.available_width() - 1100.) / 2.).max(0.);
+                let mut rect = ui.available_rect_before_wrap();
+                rect.min.x += pad;
+                rect.max.x -= pad;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui::details::show(self, ui, ctx)
+                });
+            });
+            ui::popups::show(self, ctx);
+            return;
+        }
         let sidebar_fill = ctx.style().visuals.window_fill;
         let panel_fill = ctx.style().visuals.panel_fill;
         egui::SidePanel::left("sections")
@@ -2382,6 +2460,120 @@ mod ui_tests {
                 assert!((first - edit_x()).abs() < 1.);
             }
         }
+        Ok(())
+    }
+    #[test]
+    fn visual_editor_changes_selection_saves_and_switches_modes() -> Result<()> {
+        let (_dir, mut app) = test_app()?;
+        let ctx = egui::Context::default();
+        appearance::configure(&ctx);
+        app.new_draft(EntryKind::Note);
+        let draft = app.draft.as_mut().unwrap();
+        draft.title = "Doc".into();
+        draft.body = "Пример текста".into();
+        app.workspace.focus = true;
+        let locate = |app: &mut App, key: &str| {
+            let labels = catalog_frame(app, &ctx, vec![]);
+            labels
+                .iter()
+                .find(|(t, _)| t == key)
+                .unwrap_or_else(|| panic!("{key} {labels:?}"))
+                .1
+        };
+        let pos = locate(&mut app, "Пример текста");
+        click(&mut app, &ctx, pos);
+        catalog_frame(
+            &mut app,
+            &ctx,
+            press(egui::Key::A, egui::Modifiers::COMMAND),
+        );
+        let button = locate(&mut app, "B");
+        click(&mut app, &ctx, button);
+        assert!(
+            app.draft
+                .as_ref()
+                .unwrap()
+                .body
+                .contains("<strong>Пример текста</strong>"),
+            "{:?}",
+            app.draft.as_ref().unwrap().body
+        );
+        let button = locate(&mut app, "Markdown");
+        click(&mut app, &ctx, button);
+        locate(&mut app, "<strong>Пример текста</strong>");
+        catalog_frame(&mut app, &ctx, press(egui::Key::S, egui::Modifiers::CTRL));
+        assert!(app.draft.is_none());
+        let target = app.selected.unwrap();
+        assert_eq!(
+            app.library
+                .as_ref()
+                .unwrap()
+                .full_entry_text(target)?
+                .unwrap(),
+            "<strong>Пример текста</strong>"
+        );
+        locate(&mut app, "Пример текста");
+        Ok(())
+    }
+
+    #[test]
+    fn drag_catalog_row_to_section() -> Result<()> {
+        let (_dir, mut app) = test_app()?;
+        let ctx = egui::Context::default();
+        appearance::configure(&ctx);
+        let lib = app.library.as_mut().unwrap();
+        let section = lib.add_section("Destination")?;
+        let entry = lib.save_text(None, 1, EntryKind::Note, "Drag me", "content", &[])?;
+        app.reload()?;
+        let labels = catalog_frame(&mut app, &ctx, vec![]);
+        let point = |name: &str| labels.iter().find(|(s, _)| s == name).unwrap().1;
+        let (from, to) = (point("Drag me"), point("Destination"));
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        catalog_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(from), button(from, true)],
+        );
+        for pos in [from.lerp(to, 0.5), to] {
+            catalog_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        }
+        catalog_frame(&mut app, &ctx, vec![button(to, false)]);
+        assert_eq!(app.scope, Scope::Section(section));
+        assert_eq!(
+            app.entries[app.entry_index(entry).unwrap()].section,
+            section
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_blocks_render_in_theme_and_focus_modes() -> Result<()> {
+        let (_dir, mut app) = test_app()?;
+        let ctx = egui::Context::default();
+        appearance::configure(&ctx);
+        app.new_draft(EntryKind::Note);
+        let d = app.draft.as_mut().unwrap();
+        d.title = "Mix".into();
+        d.body="# Title\n**bold** and <u>underline</u>\n- [x] check\n| a | b |\n|---|---|\n|1|2|\n```rs\nfn main() {}\n```".into();
+        for focus in [false, true] {
+            app.workspace.focus = focus;
+            for lang in [LangPreference::En, LangPreference::Ru] {
+                app.lang_pref = lang;
+                let labels = catalog_frame(&mut app, &ctx, vec![]);
+                assert!(labels.iter().any(|(t, _)| t == "Markdown"));
+            }
+        }
+        catalog_frame(&mut app, &ctx, press(egui::Key::S, egui::Modifiers::CTRL));
+        let labels = catalog_frame(&mut app, &ctx, vec![]);
+        assert!(
+            labels.iter().any(|(t, _)| t == "Копировать код"),
+            "{labels:?}"
+        );
         Ok(())
     }
 }

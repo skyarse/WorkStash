@@ -31,33 +31,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             let button = ui.button(tr(lang, "nav.add_section"));
             if button.clicked() {
                 app.section_name.clear();
+                app.workspace.edit = Default::default();
+                app.workspace.edit.parent = app.scope.section().filter(|id| *id != 1);
             }
             app.trigger(&button, Panel::Section);
         });
     });
 
-    let mut destination = None;
     let mut toggle_tag: Option<String> = None;
-    let tags_height = if app.tags.is_empty() { 0. } else { 150. };
-    egui::ScrollArea::vertical()
-        .id_salt("sections-list")
-        .max_height((ui.available_height() - 86. - tags_height).max(35.))
-        .show(ui, |ui| {
-            for (id, name) in &app.sections {
-                let scope = Scope::Section(*id);
-                let name = super::section_label(lang, *id, name);
-                if navigation_button(ui, app.scope == scope && app.tag_filter.is_none(), name)
-                    .on_hover_text(name)
-                    .clicked()
-                {
-                    destination = Some(scope);
-                }
-            }
-        });
-    if let Some(scope) = destination {
-        app.switch_scope(scope);
-    }
-
+    super::organize::tree(app, ui);
     if !app.tags.is_empty() {
         ui.add_space(10.);
         ui.horizontal(|ui| {

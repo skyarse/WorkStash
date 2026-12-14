@@ -1683,6 +1683,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -4741,15 +4743,18 @@ dependencies = [
  "arboard",
  "ashpd",
  "async-channel",
+ "base64 0.22.1",
  "csv",
  "eframe",
  "egui_commonmark",
  "egui_extras",
  "flate2",
  "futures-lite",
+ "image",
  "ksni",
  "mundy",
  "oo7",
+ "percent-encoding",
  "pollster",
  "rand 0.8.8",
  "raw-window-handle",
@@ -4766,6 +4771,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "wl-clipboard-rs",
+ "yaml-rust",
  "zeroize",
 ]
 

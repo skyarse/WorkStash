@@ -42,6 +42,9 @@ impl OpenPanel {
     }
 
     pub fn should_close(&self, ctx: &egui::Context) -> bool {
+        if ctx.memory(|m| m.any_popup_open()) {
+            return false;
+        }
         ctx.input(|i| {
             i.key_pressed(egui::Key::Escape)
                 || (i.pointer.any_pressed()
@@ -54,6 +57,7 @@ impl OpenPanel {
     pub fn draw(&self, ctx: &egui::Context, body: impl FnOnce(&mut egui::Ui)) -> Rect {
         let screen = ctx.screen_rect();
         let width = (match self.kind {
+            Panel::Section | Panel::RenameSection | Panel::Settings => 290.,
             Panel::PromptFill => 440.,
             Panel::Server => 400.,
             Panel::DeleteSection | Panel::DeleteEntries => 270.,

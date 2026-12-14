@@ -45,7 +45,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             let rename_btn = ui.small_button(tr(lang, "catalog.rename_section"));
             if rename_btn.clicked() {
-                app.section_name = title.clone();
+                app.section_name = crate::workspace::leaf(&title).to_owned();
+                app.workspace.edit = app
+                    .workspace
+                    .sections
+                    .get(&app.scope.section().unwrap())
+                    .cloned()
+                    .unwrap_or_default();
             }
             app.trigger(&rename_btn, Panel::RenameSection);
 
@@ -211,6 +217,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     let mut select_id = None;
     let mut favorite_idx = None;
+    let mut pin = None;
+    let mut tab = None;
     let mut copy_body_id = None;
     let mut delete_one: Option<(i64, egui::Response)> = None;
 
@@ -244,9 +252,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         } else {
                             kind.to_owned()
                         };
+                        let pinned = app.workspace.pinned.contains(&entry_id);
+                        let metadata = if pinned {
+                            format!("◆ {metadata}")
+                        } else {
+                            metadata
+                        };
                         let row_resp = ui.add_sized(
                             [ui.available_width(), 38.],
                             egui::Button::new(RichText::new(&entry_title).size(15.))
+                                .sense(egui::Sense::click_and_drag())
                                 .shortcut_text(
                                     RichText::new(metadata)
                                         .small()
@@ -256,6 +271,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 .corner_radius(7)
                                 .selected(app.selected == Some(entry_id)),
                         );
+                        if row_resp.drag_started() {
+                            row_resp.dnd_set_drag_payload(if app.marked.contains(&entry_id) {
+                                app.marked.iter().copied().collect::<Vec<_>>()
+                            } else {
+                                vec![entry_id]
+                            });
+                        }
+                        if row_resp.middle_clicked() {
+                            tab = Some(entry_id);
+                        }
                         if row_resp.clicked() {
                             if app.selecting {
                                 if !app.marked.remove(&entry_id) {
@@ -267,6 +292,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                         let row_for_menu = row_resp.clone();
                         row_resp.on_hover_text(&entry_title).context_menu(|ui| {
+                            if ui.button(tr(lang, "org.tab")).clicked() {
+                                tab = Some(entry_id);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .button(tr(lang, if pinned { "org.unpin" } else { "org.pin" }))
+                                .clicked()
+                            {
+                                pin = Some((entry_id, !pinned));
+                                ui.close_menu();
+                            }
                             if ui.button(favorite_label(lang, entry_fav)).clicked() {
                                 favorite_idx = Some(index);
                                 ui.close_menu();
@@ -288,6 +324,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         });
 
+    if let Some(id) = tab {
+        super::organize::open_tab(app, id);
+    }
+    if let Some((id, on)) = pin {
+        let r = app
+            .library
+            .as_ref()
+            .unwrap()
+            .pin(id, on)
+            .and_then(|_| app.reload());
+        app.report(r);
+    }
     if let Some(id) = select_id {
         app.select_entry(id, false);
     }
