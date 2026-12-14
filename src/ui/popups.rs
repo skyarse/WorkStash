@@ -90,8 +90,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let r = chosen_lang.save_default();
                 app.report(r);
             }
-            if let Some(launcher) = &app.launcher {
-                launcher.borrow_mut().settings(ui);
+            if app.desk.enabled("desk.kde") {
+                crate::kde::settings(app, ui);
+                if let Some(launcher) = &app.launcher {
+                    launcher.borrow_mut().settings(ui);
+                }
             }
             if app.library.is_some() {
                 ui.separator();

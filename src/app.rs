@@ -210,6 +210,7 @@ pub struct App {
     pub linked_workflows: Vec<(i64, i64, String)>,
     pub nav_history: Vec<NavEntry>,
     pub raw_text_view: bool,
+    pub capture: crate::kde::Capture,
     pub flow: Option<crate::flow::Flow>,
     pub skill: Option<crate::skills::Skill>,
     pub equipment: crate::equipment::Status,
@@ -276,6 +277,7 @@ impl Default for App {
             linked_workflows: Vec::new(),
             nav_history: Vec::new(),
             raw_text_view: false,
+            capture: Default::default(),
             flow: None,
             skill: None,
             equipment: Default::default(),
@@ -340,6 +342,7 @@ impl App {
     }
 
     pub fn load(&mut self, path: &Path) -> Result<()> {
+        ensure!(!self.capture.pending(), msg("kde.pending"));
         ensure!(self.skill.is_none(), msg("skill.unfinished"));
         self.try_flush_draft()?;
         let lib = Library::open(path)?;
@@ -723,6 +726,7 @@ impl App {
                 Ok(order) => {
                     *self.desk.layout.use_count.entry(id).or_default() += 1;
                     self.entries[index].last_used = order;
+                    self.desk.featured = None;
                     self.catalog_view.invalidate();
                 }
                 Err(err) => self.status = format!("{err:#}"),
@@ -742,6 +746,7 @@ impl App {
         match result {
             Ok(()) => {
                 entry.favorite = next;
+                self.desk.featured = None;
                 if let Some(detail) = &mut self.selected_detail {
                     if detail.summary.id == id {
                         detail.summary.favorite = next;
@@ -1671,6 +1676,10 @@ impl App {
     }
 
     pub fn can_close(&mut self) -> bool {
+        if self.capture.pending() {
+            self.status = msg("kde.pending").into();
+            return false;
+        }
         if self.skill.is_some()
             || self.manager.transfer.is_some()
             || self.import_job.is_some()
@@ -1727,6 +1736,7 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.can_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        crate::kde::show(self, ctx);
         crate::flow::window(self, ctx);
         crate::skills::window(self, ctx);
         crate::notebook::changes(self, ctx);
@@ -1898,7 +1908,12 @@ impl App {
             self.desk.hide_right = !self.desk.hide_right;
         }
 
-        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K)) {
+        let key = match self.desk.settings.jump_key.as_str() {
+            "J" => egui::Key::J,
+            "G" => egui::Key::G,
+            _ => egui::Key::K,
+        };
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, key)) {
             if self.palette.is_some() {
                 self.palette = None;
             } else {

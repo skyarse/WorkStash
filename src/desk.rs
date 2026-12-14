@@ -25,6 +25,7 @@ pub struct Layout {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub jump_key: String,
     pub compact: bool,
     pub oled: bool,
     pub mono: bool,
@@ -39,6 +40,7 @@ pub struct Settings {
 }
 #[derive(Default)]
 pub struct Desk {
+    pub featured: Option<[Vec<usize>; 5]>,
     pub settings: Settings,
     pub home: bool,
     pub hide_left: bool,
@@ -56,9 +58,12 @@ impl Desk {
     pub fn start(&mut self) {
         self.live = true;
         self.settings = config_file()
-            .and_then(|p| fs::read(p.with_file_name("desktop.json")).ok())
+            .and_then(|p| fs::read(p.with_file_name("workspace.json")).ok())
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
+        if !matches!(self.settings.jump_key.as_str(), "G" | "J") {
+            self.settings.jump_key = "K".into();
+        }
     }
     pub fn save(&mut self, root: Option<&PathBuf>, w: &Workspace) {
         if !self.live {
@@ -73,7 +78,7 @@ impl Desk {
         }
         if let Some(path) = config_file() {
             if let Ok(bytes) = serde_json::to_vec(&self.settings) {
-                let _ = write_atomic(&path.with_file_name("desktop.json"), &bytes);
+                let _ = write_atomic(&path.with_file_name("workspace.json"), &bytes);
             }
         }
     }
@@ -116,6 +121,7 @@ impl Desk {
 impl App {
     pub fn refresh_desk(&mut self) {
         let d = &mut self.desk;
+        d.featured = None;
         d.counts.clear();
         let mut descendants = HashMap::<i64, HashSet<i64>>::new();
         let mut counts = HashMap::<i64, usize>::new();
@@ -201,6 +207,39 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 pub fn home(app: &mut App, ui: &mut egui::Ui) {
+    if app.desk.featured.is_none() {
+        app.desk.featured = Some(std::array::from_fn(|index| {
+            let mut rows: Vec<_> = app
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| {
+                    let score = match index {
+                        0 if app.workspace.pinned.contains(&e.id) => e.updated_at,
+                        1 if e.last_used > 0 => e.last_used,
+                        2 if e.kind == EntryKind::Snippet => {
+                            app.desk
+                                .layout
+                                .use_count
+                                .get(&e.id)
+                                .copied()
+                                .unwrap_or_default() as i64
+                        }
+                        3 if e.kind == EntryKind::Prompt && e.favorite => e.updated_at,
+                        4 => e.updated_at,
+                        _ => return None,
+                    };
+                    Some((std::cmp::Reverse(score), i))
+                })
+                .collect();
+            if rows.len() > 6 {
+                rows.select_nth_unstable(6);
+                rows.truncate(6);
+            }
+            rows.sort_unstable();
+            rows.into_iter().map(|(_, i)| i).collect()
+        }));
+    }
     let lang = app.lang();
     ui.heading(tr(lang, "desk.home"));
     ui.weak(format!(
@@ -255,36 +294,14 @@ pub fn home(app: &mut App, ui: &mut egui::Ui) {
         .into_iter()
         .enumerate()
         {
-            let mut list: Vec<_> = app
-                .entries
-                .iter()
-                .filter(|e| match index {
-                    0 => app.workspace.pinned.contains(&e.id),
-                    1 => e.last_used > 0,
-                    2 => e.kind == EntryKind::Snippet,
-                    3 => e.kind == EntryKind::Prompt && e.favorite,
-                    _ => true,
-                })
-                .collect();
+            let list = &app.desk.featured.as_ref().unwrap()[index];
             if list.is_empty() {
                 continue;
             }
-            list.sort_by_cached_key(|e| {
-                std::cmp::Reverse(match index {
-                    1 => e.last_used,
-                    2 => app
-                        .desk
-                        .layout
-                        .use_count
-                        .get(&e.id)
-                        .copied()
-                        .unwrap_or_default() as i64,
-                    _ => e.updated_at,
-                })
-            });
             ui.add_space(7.);
             ui.strong(tr(lang, if index == 0 { "desk.pinned" } else { key }));
-            for e in list.into_iter().take(6) {
+            for &i in list {
+                let e = &app.entries[i];
                 ui.horizontal(|ui| {
                     if ui.link(&e.title).clicked() {
                         jump = Some(e.id);

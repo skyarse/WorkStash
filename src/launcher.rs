@@ -121,7 +121,7 @@ fn startup_path() -> Result<PathBuf> {
         .join("autostart/io.github.skyarse.WorkStash.desktop"))
 }
 
-fn desktop_entry(path: &Path) -> Result<String> {
+pub fn desktop_entry(path: &Path) -> Result<String> {
     ensure!(path.is_absolute(), msg("error.path_encoding"));
     let path = path.to_str().context(msg("error.path_encoding"))?;
     ensure!(

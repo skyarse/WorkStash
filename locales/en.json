@@ -601,5 +601,17 @@
   "flow.warn": "Nodes including embedded secrets and credential references, plus connections, will be sent over HTTPS. Settings will reset. Review the destination and parameters.",
   "flow.confirm": "I checked the destination and copy contents",
   "flow.done": "Copy created. Check credentials in n8n before running.",
-  "flow.synced": "n8n snapshots updated"
+  "flow.synced": "n8n snapshots updated",
+  "kde.keys": "Quick jump",
+  "kde.about": "KRunner shortcuts and Dolphin actions use the current executable path. Update them after moving the AppImage.",
+  "kde.add": "Install or update",
+  "kde.remove": "Remove actions",
+  "kde.done": "Desktop actions updated",
+  "kde.failed": "Could not read the Wayland selection up to 512 KiB.",
+  "kde.files": "Import into WorkStash",
+  "kde.quick": "Quick note (Ctrl+N)",
+  "kde.plain": "Unencrypted text. Save or close this note before exiting.",
+  "kde.title": "Title or first line",
+  "kde.save": "Save to Inbox",
+  "kde.pending": "Save or close the quick note first."
 }

@@ -119,7 +119,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ui,
             &mut app.query,
             "catalog-search",
-            tr(lang, "catalog.search_hint"),
+            &tr(lang, "catalog.search_hint").replace(
+                "Ctrl+K",
+                match app.desk.settings.jump_key.as_str() {
+                    "J" => "Ctrl+J",
+                    "G" => "Ctrl+G",
+                    _ => "Ctrl+K",
+                },
+            ),
         );
         if app.focus_search {
             input.request_focus();
