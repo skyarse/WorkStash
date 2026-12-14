@@ -110,19 +110,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             app.secret = Default::default();
             state.confirm_remove = false;
         }
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut state.name)
-                    .hint_text(tr(lang, "access.key_name"))
-                    .desired_width((ui.available_width() - 90.).max(60.)),
-            );
-            add = ui
-                .add_enabled(
-                    !state.name.trim().is_empty(),
-                    egui::Button::new(tr(lang, "access.add")),
-                )
-                .clicked();
-        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), ui.spacing().interact_size.y),
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                add = ui
+                    .add_enabled(
+                        !state.name.trim().is_empty(),
+                        egui::Button::new(tr(lang, "access.add")),
+                    )
+                    .clicked();
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.name)
+                        .hint_text(tr(lang, "access.key_name"))
+                        .desired_width(f32::INFINITY),
+                );
+            },
+        );
         super::secret_field(
             ui,
             egui::TextEdit::singleline(&mut *app.secret)

@@ -2350,4 +2350,38 @@ mod ui_tests {
         assert!(app.can_close());
         Ok(())
     }
+
+    #[test]
+    fn credential_panel_keeps_catalog_width_across_frames() -> Result<()> {
+        let (_dir, mut app) = test_app()?;
+        let ctx = egui::Context::default();
+        appearance::configure(&ctx);
+        let id = app.library.as_mut().unwrap().save_text(
+            None,
+            1,
+            EntryKind::Credential,
+            "Test",
+            "",
+            &[],
+        )?;
+        app.reload()?;
+        app.select_entry(id, false);
+        for lang in [LangPreference::Ru, LangPreference::En] {
+            app.lang_pref = lang;
+            let edit = i18n::tr(app.lang(), "details.edit");
+            let mut edit_x = || {
+                catalog_frame(&mut app, &ctx, vec![])
+                    .into_iter()
+                    .find(|(text, _)| text == edit)
+                    .unwrap()
+                    .1
+                    .x
+            };
+            let first = edit_x();
+            for _ in 0..6 {
+                assert!((first - edit_x()).abs() < 1.);
+            }
+        }
+        Ok(())
+    }
 }
