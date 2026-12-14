@@ -211,7 +211,7 @@ impl Library {
             ("docker", Some(0), "□", 2),
             ("docs", Some(5), "≡", 2),
             ("compose", Some(5), "#", 2),
-            ("network", Some(0), "◆", 2),
+            ("network", Some(0), "@network", 2),
             ("joplin", Some(8), "J", 2),
             ("baikal", Some(8), "B", 2),
             ("configs", Some(8), "#", 2),

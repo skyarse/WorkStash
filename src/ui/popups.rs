@@ -109,7 +109,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 tr(lang, "popup.create_section")
             };
             ui.label(tr(lang, "popup.section_name"));
-            let input = ui.text_edit_singleline(&mut app.section_name);
+            let input = ui.add(
+                egui::TextEdit::singleline(&mut app.section_name).desired_width(f32::INFINITY),
+            );
             super::organize::style_settings(app, ui);
             let button = ui.add_enabled(
                 !app.section_name.trim().is_empty(),

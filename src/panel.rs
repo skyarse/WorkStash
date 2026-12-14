@@ -57,7 +57,8 @@ impl OpenPanel {
     pub fn draw(&self, ctx: &egui::Context, body: impl FnOnce(&mut egui::Ui)) -> Rect {
         let screen = ctx.screen_rect();
         let width = (match self.kind {
-            Panel::Section | Panel::RenameSection | Panel::Settings => 290.,
+            Panel::Section | Panel::RenameSection => 316.,
+            Panel::Settings => 290.,
             Panel::PromptFill => 440.,
             Panel::Server => 400.,
             Panel::DeleteSection | Panel::DeleteEntries => 270.,
@@ -91,15 +92,18 @@ impl OpenPanel {
             .show(ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.set_width(width);
+                    let space = if matches!(self.kind, Panel::Section | Panel::RenameSection) {
+                        // Allow the section palette to grow beyond the default popup height.
+                        screen.height()
+                    } else if above {
+                        y - screen.top()
+                    } else {
+                        screen.bottom() - y
+                    };
+                    let height = (space - 22.).max(120.);
+                    ui.set_max_height(height);
                     egui::ScrollArea::vertical()
-                        .max_height(
-                            (if above {
-                                y - screen.top()
-                            } else {
-                                screen.bottom() - y
-                            } - 22.)
-                                .max(120.),
-                        )
+                        .max_height(height)
                         .show(ui, body);
                 })
             })

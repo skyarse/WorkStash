@@ -194,6 +194,7 @@ pub struct App {
     pub trash: Vec<(i64, String)>,
     pub access: ui::access::AccessState,
     pub workspace: crate::workspace::Workspace,
+    sidebar_width: f32,
     pub sections: Vec<(i64, String)>,
     pub tags: Vec<(String, usize)>,
     pub n8n_profiles: Vec<N8nProfile>,
@@ -252,6 +253,7 @@ impl Default for App {
             trash: Vec::new(),
             access: Default::default(),
             workspace: Default::default(),
+            sidebar_width: 252.,
             sections: Vec::new(),
             tags: Vec::new(),
             n8n_profiles: Vec::new(),
@@ -300,6 +302,13 @@ impl App {
             ..Self::default()
         };
         i18n::set_message_language(app.lang());
+        if let Some(width) = config_file()
+            .and_then(|p| fs::read_to_string(p.with_file_name("sidebar-width")).ok())
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|w| (200.0..=460.0).contains(w))
+        {
+            app.sidebar_width = width;
+        }
         if let Some(path) = config_file().and_then(|p| fs::read_to_string(p).ok()) {
             let parent = Path::new(path.trim());
             if parent.join("WorkStash.library/catalog.sqlite3").is_file() {
@@ -1765,18 +1774,23 @@ impl App {
         }
         let sidebar_fill = ctx.style().visuals.window_fill;
         let panel_fill = ctx.style().visuals.panel_fill;
-        egui::SidePanel::left("sections")
-            .default_width(210.)
-            .width_range(180.0..=270.)
+        let reserve = if wide { 640. } else { 420. };
+        let maximum = (ctx.available_rect().width() - reserve).clamp(200., 460.);
+        let sections = egui::SidePanel::left("sections")
+            .resizable(true)
+            .default_width(self.sidebar_width)
+            .width_range(200.0..=maximum)
             .frame(
                 egui::Frame::new()
                     .fill(sidebar_fill)
                     .inner_margin(egui::Margin::symmetric(13, 16)),
             )
             .show(ctx, |ui| ui::sidebar::show(self, ui, ctx));
+        self.sidebar_width = sections.response.rect.width();
 
         if wide {
-            let max_width = (ctx.available_rect().width() * 0.6).max(340.);
+            let remaining = ctx.available_rect().width();
+            let max_width = (remaining * 0.6).min(remaining - 320.).max(310.);
             egui::SidePanel::right("details")
                 .default_width(430.)
                 .width_range(310.0..=max_width)
@@ -1808,6 +1822,18 @@ impl App {
                 }
             });
 
+        let edge = sections.response.rect.right_center();
+        let grip = egui::Rect::from_center_size(edge, egui::vec2(4., 38.));
+        let grip_color = if ctx
+            .pointer_hover_pos()
+            .is_some_and(|p| (p.x - edge.x).abs() <= 5.)
+        {
+            ctx.style().visuals.selection.stroke.color
+        } else {
+            ctx.style().visuals.weak_text_color().gamma_multiply(0.6)
+        };
+        ctx.layer_painter(egui::LayerId::background())
+            .rect_filled(grip, 2., grip_color);
         ui::popups::show(self, ctx);
     }
 }
@@ -1850,6 +1876,12 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_draft_now();
+        if let Some(path) = config_file() {
+            let _ = write_atomic(
+                &path.with_file_name("sidebar-width"),
+                self.sidebar_width.to_string().as_bytes(),
+            );
+        }
         if let Some((hash, used_wayland, _)) = self.secret_clipboard.take() {
             desktop::clear_secret_clipboard_on_exit(hash, used_wayland);
         }
@@ -1921,7 +1953,7 @@ mod ui_tests {
         app.load(dir.path())?;
         let labels = catalog_frame(&mut app, &ctx, vec![]);
         let point = |name: &str| labels.iter().find(|(s, _)| s == name).unwrap().1;
-        let settings = point("Настройки…");
+        let settings = point("Настройки");
         click(&mut app, &ctx, settings);
         assert_eq!(app.panel.unwrap().kind, Panel::Settings);
 
@@ -2513,6 +2545,134 @@ mod ui_tests {
             "<strong>Пример текста</strong>"
         );
         locate(&mut app, "Пример текста");
+        Ok(())
+    }
+
+    #[test]
+    fn section_palette_applies_a_swatch_and_keeps_the_save_button_visible() -> Result<()> {
+        let (_dir, mut app) = test_app()?;
+        app.lang_pref = LangPreference::Ru;
+        let ctx = egui::Context::default();
+        appearance::configure(&ctx);
+        let id = app
+            .library
+            .as_mut()
+            .unwrap()
+            .add_section("Сетевое оборудование")?;
+        app.reload()?;
+        app.switch_scope(Scope::Section(id));
+        let labels = catalog_frame(&mut app, &ctx, vec![]);
+        let rename = labels
+            .iter()
+            .find(|(t, _)| t == "Переименовать раздел")
+            .unwrap()
+            .1;
+        click(&mut app, &ctx, rename);
+        let frame = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+        let swatches = frame
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Circle(c)
+                    if c.radius == 10. && c.fill != egui::Color32::TRANSPARENT =>
+                {
+                    Some(c.center)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(swatches.len(), 10);
+        let save = frame
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.job.text == "Переименовать" => {
+                    let rect = t.visual_bounding_rect();
+                    assert!(s.clip_rect.contains_rect(rect));
+                    Some(rect.center())
+                }
+                _ => None,
+            })
+            .unwrap();
+        click(&mut app, &ctx, swatches[4]);
+        assert_eq!(app.workspace.edit.color, 4);
+        click(&mut app, &ctx, save);
+        assert!(app.panel.is_none());
+        assert_eq!(app.workspace.sections[&id].color, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn sidebar_wraps_and_can_be_widened_with_the_pointer() -> Result<()> {
+        let (_dir, mut app) = test_app()?;
+        let ctx = egui::Context::default();
+        appearance::configure(&ctx);
+        app.sidebar_width = 200.;
+        let name = "Искусственный интеллект";
+        let lib = app.library.as_mut().unwrap();
+        let id = lib.add_section(name)?;
+        lib.add_section("Docker")?;
+        app.reload()?;
+        let positions = |app: &mut App| {
+            let frame = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1020., 680.),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.show(ctx),
+            );
+            let bounds = |title: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|s| {
+                        let egui::Shape::Text(t) = &s.shape else {
+                            return None;
+                        };
+                        if t.galley.job.text != title || t.pos.x > app.sidebar_width {
+                            return None;
+                        }
+                        assert!(!t.galley.elided);
+                        Some((t.galley.rows.len(), t.visual_bounding_rect()))
+                    })
+                    .unwrap()
+            };
+            let (lines, long) = bounds(name);
+            let (_, short) = bounds("Docker");
+            assert!((long.left() - short.left()).abs() < 2.);
+            assert!(long.bottom() < short.top());
+            (lines, long.center())
+        };
+        let (lines, pos) = positions(&mut app);
+        assert!(lines >= 2);
+        click(&mut app, &ctx, pos);
+        assert_eq!(app.scope, Scope::Section(id));
+        let from = egui::pos2(app.sidebar_width, 340.);
+        let to = egui::pos2(360., 340.);
+        let press = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        catalog_frame(
+            &mut app,
+            &ctx,
+            vec![egui::Event::PointerMoved(from), press(from, true)],
+        );
+        for p in [from.lerp(to, 0.5), to] {
+            catalog_frame(&mut app, &ctx, vec![egui::Event::PointerMoved(p)]);
+        }
+        catalog_frame(&mut app, &ctx, vec![press(to, false)]);
+        assert!(
+            (app.sidebar_width - to.x).abs() < 2.,
+            "{}",
+            app.sidebar_width
+        );
+        assert_eq!(positions(&mut app).0, 1);
         Ok(())
     }
 

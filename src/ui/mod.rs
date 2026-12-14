@@ -2,6 +2,7 @@ pub mod access;
 pub mod catalog;
 pub mod details;
 pub mod editor;
+mod icons;
 pub mod import_preview;
 pub mod organize;
 pub mod palette;
@@ -19,16 +20,6 @@ pub fn favorite_label(lang: Lang, favorite: bool) -> &'static str {
     } else {
         tr(lang, "fav.add")
     }
-}
-
-pub fn navigation_button(ui: &mut egui::Ui, selected: bool, title: &str) -> egui::Response {
-    ui.add(
-        egui::Button::new(title)
-            .min_size(egui::vec2(ui.available_width(), 32.))
-            .truncate()
-            .corner_radius(7)
-            .selected(selected),
-    )
 }
 
 fn section_label(lang: Lang, id: i64, name: &str) -> &str {

@@ -26,11 +26,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     .to_owned();
 
     ui.horizontal(|ui| {
-        let header = egui::Label::new(RichText::new(&title).heading())
-            .halign(egui::Align::LEFT)
-            .truncate();
-        ui.add_sized([(ui.available_width() - 126.).max(40.), 34.], header)
-            .on_hover_text(&title);
+        let width = (ui.available_width() - 120.).max(40.);
+        let heading = if width < 220. {
+            RichText::new(&title).size(18.)
+        } else {
+            RichText::new(&title).heading()
+        };
+        let header = egui::Label::new(heading).halign(egui::Align::LEFT).wrap();
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 34.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_width(width);
+                ui.add(header).on_hover_text(&title);
+            },
+        );
         if app.scope == Scope::Trash {
             return;
         }
@@ -253,14 +263,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             kind.to_owned()
                         };
                         let pinned = app.workspace.pinned.contains(&entry_id);
-                        let metadata = if pinned {
-                            format!("◆ {metadata}")
+                        let label = RichText::new(&entry_title).size(15.);
+                        let button = if pinned {
+                            egui::Button::image_and_text(
+                                super::icons::Icon::Pin.image(ui, 15., ui.visuals().text_color()),
+                                label,
+                            )
                         } else {
-                            metadata
+                            egui::Button::new(label)
                         };
                         let row_resp = ui.add_sized(
                             [ui.available_width(), 38.],
-                            egui::Button::new(RichText::new(&entry_title).size(15.))
+                            button
                                 .sense(egui::Sense::click_and_drag())
                                 .shortcut_text(
                                     RichText::new(metadata)

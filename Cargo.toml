@@ -43,6 +43,9 @@ url = "2"
 wl-clipboard-rs = "0.9"
 zeroize = "1"
 
+[build-dependencies]
+resvg = { version = "0.37", default-features = false }
+
 [profile.release]
 strip = true
 

@@ -1,8 +1,18 @@
+use super::icons::{Icon, SECTIONS};
 use crate::{app::App, catalog::Scope, i18n::tr, workspace::leaf};
 use eframe::egui::{self, Color32, RichText};
 use std::collections::{HashMap, HashSet};
 
+// Values below the flag are theme-aware swatches, including the original six.
+const CUSTOM: usize = 1 << 24;
+fn custom_color([r, g, b]: [u8; 3]) -> usize {
+    u32::from_be_bytes([1, r, g, b]) as usize
+}
 fn color(ui: &egui::Ui, index: usize) -> Color32 {
+    if index & CUSTOM != 0 {
+        let [_, r, g, b] = (index as u32).to_be_bytes();
+        return Color32::from_rgb(r, g, b);
+    }
     let colors = if ui.visuals().dark_mode {
         [
             [111, 191, 255],
@@ -10,6 +20,10 @@ fn color(ui: &egui::Ui, index: usize) -> Color32 {
             [253, 182, 112],
             [205, 161, 248],
             [249, 148, 174],
+            [98, 210, 220],
+            [237, 199, 100],
+            [250, 140, 129],
+            [163, 182, 203],
         ]
     } else {
         [
@@ -18,6 +32,10 @@ fn color(ui: &egui::Ui, index: usize) -> Color32 {
             [158, 79, 7],
             [120, 56, 165],
             [170, 43, 82],
+            [6, 105, 117],
+            [132, 93, 0],
+            [177, 52, 39],
+            [75, 96, 118],
         ]
     };
     match index.checked_sub(1).and_then(|i| colors.get(i)) {
@@ -51,27 +69,141 @@ pub fn style_settings(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
         });
-    ui.horizontal_wrapped(|ui| {
-        ui.label(tr(lang, "org.icon"));
-        ui.add(
-            egui::TextEdit::singleline(&mut style.icon)
-                .desired_width(38.)
-                .char_limit(3),
-        );
-        for icon in ["◆", "★", "●", "#", ">_", "□"] {
-            ui.selectable_value(&mut style.icon, icon.into(), icon);
+    ui.label(tr(lang, "org.icon"));
+    let tint = color(ui, style.color);
+    for row in SECTIONS.chunks(6) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().button_padding = egui::vec2(4., 4.);
+            let width = (ui.available_width() - 5. * ui.spacing().item_spacing.x) / 6.;
+            for &(id, icon, label) in row {
+                let active = style.icon == id;
+                let image = icon.image(
+                    ui,
+                    18.,
+                    if active {
+                        tint
+                    } else {
+                        ui.visuals().text_color()
+                    },
+                );
+                let r = ui.add_sized(
+                    [width, 31.],
+                    egui::Button::image(image).selected(active).corner_radius(6),
+                );
+                r.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::Button,
+                        true,
+                        active,
+                        tr(lang, label),
+                    )
+                });
+                if r.on_hover_text(tr(lang, label)).clicked() {
+                    style.icon = id.into();
+                }
+            }
+        });
+    }
+    ui.horizontal(|ui| {
+        ui.label(tr(lang, "org.custom_icon"));
+        let mut custom = if Icon::section(&style.icon).is_some() {
+            String::new()
+        } else {
+            style.icon.clone()
+        };
+        if ui
+            .add(
+                egui::TextEdit::singleline(&mut custom)
+                    .hint_text("A")
+                    .desired_width(60.)
+                    .char_limit(3),
+            )
+            .changed()
+        {
+            style.icon = custom;
         }
     });
-    ui.horizontal_wrapped(|ui| {
-        ui.label(tr(lang, "org.color"));
-        for i in 0..6 {
-            ui.selectable_value(
-                &mut style.color,
-                i,
-                RichText::new("●").color(color(ui, i)).size(18.),
-            );
+    ui.separator();
+    ui.label(tr(lang, "org.color"));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.;
+        for i in 0..10 {
+            let fill = color(ui, i);
+            let name = if i == 0 {
+                tr(lang, "org.auto").to_owned()
+            } else {
+                hex(fill)
+            };
+            let (rect, r) = ui.allocate_exact_size(egui::Vec2::splat(27.), egui::Sense::click());
+            if r.clicked() {
+                style.color = i;
+            }
+            let active = style.color == i;
+            r.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, &name)
+            });
+            ui.painter().circle_filled(rect.center(), 10., fill);
+            if active || r.hovered() || r.has_focus() {
+                ui.painter().circle_stroke(rect.center(), 12.5, (1.5, fill));
+            }
+            if active {
+                let check = if egui::Rgba::from(fill).intensity() > 0.2 {
+                    Color32::BLACK
+                } else {
+                    Color32::WHITE
+                };
+                Icon::Check.image(ui, 14., check).paint_at(
+                    ui,
+                    egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(14.)),
+                );
+            }
+            r.on_hover_text(name)
+                .on_hover_cursor(egui::CursorIcon::PointingHand);
         }
     });
+    ui.horizontal(|ui| {
+        ui.label(tr(lang, "org.custom_color"));
+        let initial = color(ui, style.color);
+        let mut rgb = [initial.r(), initial.g(), initial.b()];
+        if ui.color_edit_button_srgb(&mut rgb).changed() {
+            style.color = custom_color(rgb);
+        }
+        ui.monospace(hex(color(ui, style.color)));
+    });
+}
+
+fn hex(color: Color32) -> String {
+    format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b())
+}
+
+fn section_button(
+    ui: &mut egui::Ui,
+    title: &str,
+    icon: &str,
+    tint: Color32,
+    selected: bool,
+    inbox: bool,
+) -> egui::Response {
+    let symbol = if inbox {
+        Some(Icon::Inbox)
+    } else {
+        Icon::section(icon)
+    };
+    let button = if let Some(symbol) = symbol {
+        egui::Button::image_and_text(
+            symbol.image(ui, 16., tint),
+            RichText::new(title).color(tint),
+        )
+    } else {
+        egui::Button::new(RichText::new(format!("{icon}   {title}")).color(tint))
+    };
+    ui.add(
+        button
+            .wrap()
+            .min_size(egui::vec2(ui.available_width(), 31.))
+            .selected(selected)
+            .corner_radius(6),
+    )
 }
 
 pub fn template(app: &mut App, ui: &mut egui::Ui) {
@@ -117,6 +249,7 @@ pub fn tree(app: &mut App, ui: &mut egui::Ui) {
         .id_salt("sections-list")
         .max_height(height)
         .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 2.;
             if let Some(roots) = children.get(&None) {
                 stack.extend(roots.iter().rev().map(|&v| (v, 0usize)));
             }
@@ -129,11 +262,29 @@ pub fn tree(app: &mut App, ui: &mut egui::Ui) {
                 let branch = children.get(&Some(id));
                 ui.push_id(id, |ui| {
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 3.;
-                        ui.add_space(depth.min(5) as f32 * 10.);
+                        ui.spacing_mut().item_spacing.x = 2.;
+                        ui.spacing_mut().button_padding = egui::vec2(6., 5.);
+                        ui.spacing_mut().icon_spacing = 7.;
+                        ui.add_space(depth.min(5) as f32 * 12.);
                         if let Some(items) = branch {
                             let closed = app.workspace.collapsed.contains(&id);
-                            if ui.small_button(if closed { "+" } else { "−" }).clicked()
+                            let arrow = if closed { Icon::Right } else { Icon::Down };
+                            let hint = tr(lang, if closed { "org.expand" } else { "org.collapse" });
+                            ui.spacing_mut().button_padding.x = 2.;
+                            let r = ui.add_sized(
+                                [19., 31.],
+                                egui::Button::image(arrow.image(
+                                    ui,
+                                    14.,
+                                    ui.visuals().text_color(),
+                                ))
+                                .frame(false),
+                            );
+                            ui.spacing_mut().button_padding.x = 6.;
+                            r.widget_info(|| {
+                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint)
+                            });
+                            if r.on_hover_text(hint).clicked()
                                 && !app.workspace.collapsed.remove(&id)
                             {
                                 app.workspace.collapsed.insert(id);
@@ -141,18 +292,18 @@ pub fn tree(app: &mut App, ui: &mut egui::Ui) {
                             if !app.workspace.collapsed.contains(&id) {
                                 stack.extend(items.iter().rev().map(|&v| (v, depth + 1)));
                             }
+                        } else {
+                            ui.add_space(21.);
                         }
                         let style = app.workspace.sections.get(&id);
                         let label = if depth > 0 { leaf(name) } else { name };
-                        let text = match style.filter(|s| !s.icon.is_empty()) {
-                            Some(s) => format!("{}  {label}", s.icon),
-                            None => label.to_owned(),
-                        };
-                        let text =
-                            RichText::new(text).color(color(ui, style.map_or(0, |s| s.color)));
-                        let r = ui.add_sized(
-                            [ui.available_width(), 31.],
-                            egui::Button::new(text).selected(selected).truncate(),
+                        let r = section_button(
+                            ui,
+                            label,
+                            style.map_or("", |s| &s.icon),
+                            color(ui, style.map_or(0, |s| s.color)),
+                            selected,
+                            id == 1,
                         );
                         if r.clicked() {
                             destination = Some(scope);
@@ -339,4 +490,48 @@ pub fn links(app: &mut App, ui: &mut egui::Ui) -> bool {
         return true;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        library::Library,
+        workspace::{Section, Workspace},
+    };
+    #[test]
+    fn section_colors_and_icons_survive_reopening_the_library() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut library = Library::open(dir.path())?;
+        let id = library.configure_section(
+            None,
+            "Network",
+            &Section {
+                icon: "@network".into(),
+                color: custom_color([3, 119, 255]),
+                ..Default::default()
+            },
+        )?;
+        drop(library);
+        let library = Library::open(dir.path())?;
+        let mut state = Workspace::default();
+        state.refresh(&library.db)?;
+        let value = &state.sections[&id];
+        assert!(Icon::section(&value.icon) == Some(Icon::Network));
+        assert!(Icon::section("◆") == Some(Icon::Layers));
+        assert!(Icon::section("J").is_none());
+        let ctx = egui::Context::default();
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert_eq!(hex(color(ui, value.color)), "#0377FF");
+                    assert_eq!(hex(color(ui, custom_color([0, 0, 0]))), "#000000");
+                    assert_eq!(color(ui, 0), ui.visuals().text_color());
+                    assert_ne!(color(ui, 4), color(ui, 0));
+                });
+            });
+        }
+        Ok(())
+    }
 }
