@@ -62,8 +62,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .sections
             .iter()
             .find(|(id, _)| *id == d.section)
-            .map(|(_, name)| name.as_str())
-            .unwrap_or("Входящие");
+            .map(|(id, name)| super::section_label(lang, *id, name))
+            .unwrap_or(tr(lang, "nav.inbox"));
         egui::ComboBox::from_id_salt("editor-section")
             .selected_text(tr_fmt(
                 lang,
@@ -72,7 +72,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ))
             .show_ui(ui, |ui| {
                 for (id, name) in &app.sections {
-                    changed |= ui.selectable_value(&mut d.section, *id, name).changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut d.section,
+                            *id,
+                            super::section_label(lang, *id, name),
+                        )
+                        .changed();
                 }
             });
     });
@@ -137,22 +143,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let slot = library::draft_slot(d.id, d.kind);
             if let Some(lib) = app.library.as_ref() {
                 match lib.discard_draft(&slot) {
-                    Ok(()) => app.status = "Черновик сброшен".into(),
+                    Ok(()) => app.status = tr(lang, "status.discarded").into(),
                     Err(err) => {
-                        app.status = format!("Не удалось сбросить черновик: {err:#}");
+                        app.status =
+                            tr_fmt(lang, "error.discard", &[("error", &format!("{err:#}"))]);
                         app.draft = Some(d);
                     }
                 }
             } else {
-                app.status = "Черновик сброшен".into();
+                app.status = tr(lang, "status.discarded").into();
             }
         }
         return;
     }
 
     if cancel_clicked {
-        app.flush_draft_now();
-        app.draft = None;
+        if app.flush_draft_now() {
+            app.draft = None;
+        }
         return;
     }
 
@@ -187,10 +195,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 if !app.query.trim().is_empty() {
                     app.query.clear();
                 }
-                app.selected = Some(id);
+                app.select_entry(id, false);
                 let r = app.reload();
                 if r.is_ok() {
-                    app.status = "Запись сохранена".into();
+                    app.status = tr(lang, "status.entry_saved").into();
                 }
                 app.report(r);
             }

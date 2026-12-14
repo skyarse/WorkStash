@@ -79,7 +79,7 @@ impl LangPreference {
 
     pub fn save_default(self) -> Result<()> {
         let path = config_file()
-            .ok_or_else(|| anyhow::anyhow!("Не найдена папка настроек"))?
+            .ok_or_else(|| anyhow::anyhow!(msg("error.config")))?
             .with_file_name("lang");
         save_to(&path, self)
     }
@@ -102,6 +102,29 @@ fn save_to(path: &Path, pref: LangPreference) -> Result<()> {
     write_atomic(path, key.as_bytes())
 }
 
+// The single application window and its background jobs share the selected language.
+static ENGLISH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_message_language(lang: Lang) {
+    ENGLISH.store(lang == Lang::En, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn message_language() -> Lang {
+    if ENGLISH.load(std::sync::atomic::Ordering::Relaxed) {
+        Lang::En
+    } else {
+        Lang::Ru
+    }
+}
+
+pub fn msg(key: &'static str) -> &'static str {
+    tr(message_language(), key)
+}
+
+pub fn msg_fmt(key: &str, args: &[(&str, &str)]) -> String {
+    tr_fmt(message_language(), key, args)
+}
+
 /// Look up a localized string, falling back to English if missing or empty.
 pub fn tr(lang: Lang, key: &str) -> &str {
     let cats = catalogs();
@@ -120,11 +143,23 @@ pub fn tr(lang: Lang, key: &str) -> &str {
 
 /// Format a localized string with named `{placeholder}` arguments.
 pub fn tr_fmt(lang: Lang, key: &str, args: &[(&str, &str)]) -> String {
-    let mut out = tr(lang, key).to_owned();
-    for (name, value) in args {
-        let needle = format!("{{{name}}}");
-        out = out.replace(&needle, value);
+    // Values such as node names may themselves contain placeholder syntax.
+    let mut rest = tr(lang, key);
+    let mut out = String::with_capacity(rest.len());
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}').map(|i| i + open) else {
+            break;
+        };
+        out.push_str(&rest[..open]);
+        let key = &rest[open + 1..close];
+        if let Some((_, value)) = args.iter().find(|(name, _)| *name == key) {
+            out.push_str(value);
+        } else {
+            out.push_str(&rest[open..=close]);
+        }
+        rest = &rest[close + 1..];
     }
+    out.push_str(rest);
     out
 }
 
@@ -176,6 +211,14 @@ mod tests {
         assert_eq!(lang_from_locale("de_DE.UTF-8"), Some(Lang::En));
         assert_eq!(lang_from_locale("C"), None);
         assert_eq!(tr(Lang::Ru, "missing.key"), "missing.key");
+        assert_eq!(
+            tr_fmt(
+                Lang::En,
+                "status.updated",
+                &[("title", "{diff}"), ("diff", "OK")]
+            ),
+            "Updated: {diff} — OK"
+        );
         assert_eq!(
             tr_fmt(Lang::En, "catalog.materials_count", &[("count", "7")]),
             "Materials · 7"

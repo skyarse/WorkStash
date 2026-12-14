@@ -1,3 +1,4 @@
+use crate::i18n::{msg, msg_fmt};
 use crate::{library::extract_workflow_credentials, model::EntryKind};
 use anyhow::{anyhow, ensure, Context, Result};
 use serde_json::{json, Value};
@@ -53,7 +54,7 @@ pub struct Snapshot {
 /// Normalize an n8n server URL (HTTPS, lowercase host, no credentials/query/fragment,
 /// no trailing `/` or `/api/v1`) so saved profiles match imported `source` URLs reliably.
 pub fn normalize_base_url(base: &str) -> Result<String> {
-    let mut url = Url::parse(base.trim()).context("Введите полный HTTPS-адрес сервера")?;
+    let mut url = Url::parse(base.trim()).context(msg("error.https"))?;
     ensure!(
         url.scheme() == "https"
             && url.host_str().is_some()
@@ -61,7 +62,7 @@ pub fn normalize_base_url(base: &str) -> Result<String> {
             && url.password().is_none()
             && url.query().is_none()
             && url.fragment().is_none(),
-        "Нужен HTTPS-адрес n8n без пароля и параметров"
+        msg("error.n8n_https")
     );
     let mut path = url.path().trim_end_matches('/').to_owned();
     if let Some(stripped) = path.strip_suffix("/api/v1") {
@@ -72,11 +73,11 @@ pub fn normalize_base_url(base: &str) -> Result<String> {
 }
 
 impl Remote {
-    pub fn new(base: &str, key: String) -> Result<Self> {
+    pub fn new(base: &str, key: &str) -> Result<Self> {
         let normalized = normalize_base_url(base)?;
         let mut root = Url::parse(&normalized)?;
-        let trimmed_key = key.trim().to_owned();
-        ensure!(!trimmed_key.is_empty(), "Введите API key");
+        let trimmed_key = key.trim();
+        ensure!(!trimmed_key.is_empty(), msg("error.enter_key"));
         let path = root.path().trim_end_matches('/');
         root.set_path(&format!("{path}/api/v1"));
         Ok(Self {
@@ -85,16 +86,16 @@ impl Remote {
                 .timeout(Duration::from_secs(30))
                 .build(),
             root,
-            key: Zeroizing::new(trimmed_key),
+            key: Zeroizing::new(trimmed_key.to_owned()),
         })
     }
 
     fn endpoint(&self, segments: &[&str]) -> Result<Url> {
         let mut url = self.root.clone();
         for s in segments {
-            ensure!(!s.is_empty() && *s != "." && *s != "..", "Некорректный ID");
+            ensure!(!s.is_empty() && *s != "." && *s != "..", msg("error.id"));
             url.path_segments_mut()
-                .map_err(|_| anyhow!("Некорректный адрес"))?
+                .map_err(|_| anyhow!(msg("error.address")))?
                 .pop_if_empty()
                 .push(s);
         }
@@ -109,21 +110,18 @@ impl Remote {
             .call()
             .map_err(|e| match e {
                 ureq::Error::Status(code, _) => {
-                    anyhow!("n8n: HTTP {code}. Проверьте адрес, права ключа и доступность ресурса.")
+                    anyhow!(msg_fmt("error.n8n_http", &[("code", &code.to_string())]))
                 }
-                _ => anyhow!("Не удалось подключиться к n8n. Проверьте сеть и сертификат."),
+                _ => anyhow!(msg("error.n8n_connection")),
             })?;
-        ensure!(
-            (200..300).contains(&r.status()),
-            "Сервер вернул перенаправление"
-        );
+        ensure!((200..300).contains(&r.status()), msg("error.redirect"));
         let mut bytes = Vec::new();
         r.into_reader()
             .take(32 * 1024 * 1024 + 1)
             .read_to_end(&mut bytes)?;
-        ensure!(bytes.len() <= 32 * 1024 * 1024, "Ответ превышает 32 МиБ");
+        ensure!(bytes.len() <= 32 * 1024 * 1024, msg("error.response_size"));
         let size = bytes.len();
-        let value = serde_json::from_slice(&bytes).context("Некорректный ответ n8n")?;
+        let value = serde_json::from_slice(&bytes).context(msg("error.n8n_response"))?;
         Ok((value, size))
     }
 
@@ -144,17 +142,17 @@ impl Remote {
             }
             let (mut response, page_bytes) = self.get_with_size(&page)?;
             total = total.saturating_add(page_bytes);
-            ensure!(total <= 64 * 1024 * 1024, "Размер импорта превышает 64 МиБ");
+            ensure!(total <= 64 * 1024 * 1024, msg("error.page_size"));
             let data = response["data"]
                 .as_array_mut()
-                .context("В ответе нет списка data")?;
+                .context(msg("error.no_data"))?;
             rows.append(data);
             match response["nextCursor"].as_str().filter(|s| !s.is_empty()) {
                 None => return Ok(rows),
                 Some(c) => {
                     ensure!(
                         seen.insert(c.to_owned()) && seen.len() < 2000,
-                        "Ошибка постраничной загрузки"
+                        msg("error.pagination")
                     );
                     cursor = Some(c.to_owned());
                 }
@@ -170,7 +168,7 @@ impl Remote {
                     .as_str()
                     .map(str::to_owned)
                     .or_else(|| v["id"].as_i64().map(|n| n.to_string()))
-                    .context("Нет ID")?;
+                    .context(msg("error.no_id"))?;
                 let name = v["name"]
                     .as_str()
                     .map(str::trim)
@@ -202,7 +200,7 @@ impl Remote {
                 "rows": self.pages(self.endpoint(&[kind.path(), id, "rows"])?)?,
             })
         } else {
-            ensure!(meta["nodes"].is_array(), "В ответе нет узлов workflow");
+            ensure!(meta["nodes"].is_array(), msg("error.no_nodes"));
             meta
         };
         Ok(Snapshot {
@@ -289,17 +287,21 @@ pub fn diff_snapshots(kind: EntryKind, old_val: &Value, new_val: &Value) -> Stri
 
             let mut parts = Vec::new();
             if !added_nodes.is_empty() {
-                parts.push(format!(
-                    "+узлы ({}): {}",
-                    added_nodes.len(),
-                    added_nodes.join(", ")
+                parts.push(msg_fmt(
+                    "snapshot.nodes_added",
+                    &[
+                        ("count", &added_nodes.len().to_string()),
+                        ("nodes", &added_nodes.join(", ")),
+                    ],
                 ));
             }
             if !removed_nodes.is_empty() {
-                parts.push(format!(
-                    "-узлы ({}): {}",
-                    removed_nodes.len(),
-                    removed_nodes.join(", ")
+                parts.push(msg_fmt(
+                    "snapshot.nodes_removed",
+                    &[
+                        ("count", &removed_nodes.len().to_string()),
+                        ("nodes", &removed_nodes.join(", ")),
+                    ],
                 ));
             }
             if !added_creds.is_empty() {
@@ -310,9 +312,9 @@ pub fn diff_snapshots(kind: EntryKind, old_val: &Value, new_val: &Value) -> Stri
             }
             if parts.is_empty() {
                 if old_val == new_val {
-                    "Без изменений".into()
+                    msg("snapshot.same").into()
                 } else {
-                    "Обновлены параметры узлов".into()
+                    msg("snapshot.parameters").into()
                 }
             } else {
                 parts.join(" · ")
@@ -338,21 +340,44 @@ pub fn diff_snapshots(kind: EntryKind, old_val: &Value, new_val: &Value) -> Stri
             let removed_cols: Vec<&str> = old_cols.difference(&new_cols).copied().collect();
             let mut parts = Vec::new();
             if delta > 0 {
-                parts.push(format!("строк: {old_rows} → {new_rows} (+{delta})"));
+                parts.push(msg_fmt(
+                    "snapshot.more_rows",
+                    &[
+                        ("old_rows", &old_rows.to_string()),
+                        ("new_rows", &new_rows.to_string()),
+                        ("delta", &delta.to_string()),
+                    ],
+                ));
             } else if delta < 0 {
-                parts.push(format!("строк: {old_rows} → {new_rows} ({delta})"));
+                parts.push(msg_fmt(
+                    "snapshot.fewer_rows",
+                    &[
+                        ("old_rows", &old_rows.to_string()),
+                        ("new_rows", &new_rows.to_string()),
+                        ("delta", &delta.to_string()),
+                    ],
+                ));
             } else {
-                parts.push(format!("строк: {new_rows} (без изменений)"));
+                parts.push(msg_fmt(
+                    "snapshot.row_count",
+                    &[("new_rows", &new_rows.to_string())],
+                ));
             }
             if !added_cols.is_empty() {
-                parts.push(format!("+колонки: {}", added_cols.join(", ")));
+                parts.push(msg_fmt(
+                    "snapshot.columns_added",
+                    &[("names", &added_cols.join(", "))],
+                ));
             }
             if !removed_cols.is_empty() {
-                parts.push(format!("-колонки: {}", removed_cols.join(", ")));
+                parts.push(msg_fmt(
+                    "snapshot.columns_removed",
+                    &[("names", &removed_cols.join(", "))],
+                ));
             }
             parts.join(" · ")
         }
-        _ => "Обновлено".into(),
+        _ => msg("snapshot.updated").into(),
     }
 }
 
@@ -393,9 +418,9 @@ mod tests {
             "https://user:password@n8n.example",
             "https://n8n.example/?token=1",
         ] {
-            assert!(Remote::new(bad, "dummy".into()).is_err());
+            assert!(Remote::new(bad, "dummy").is_err());
         }
-        let r = Remote::new("https://n8n.example/sub/api/v1/", "dummy".into())?;
+        let r = Remote::new("https://n8n.example/sub/api/v1/", "dummy")?;
         assert_eq!(
             r.endpoint(&["workflows", "a/b"])?.as_str(),
             "https://n8n.example/sub/api/v1/workflows/a%2Fb"
@@ -421,7 +446,7 @@ mod tests {
             normalize_base_url("  https://N8N.Example/sub/api/v1/ ")?,
             "https://n8n.example/sub"
         );
-        let trimmed = Remote::new("https://n8n.example", "  secret-key \n".into())?;
+        let trimmed = Remote::new("https://n8n.example", "  secret-key \n")?;
         assert_eq!(trimmed.key.as_str(), "secret-key");
         Ok(())
     }

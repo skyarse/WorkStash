@@ -40,6 +40,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         .show(ui, |ui| {
             for (id, name) in &app.sections {
                 let scope = Scope::Section(*id);
+                let name = super::section_label(lang, *id, name);
                 if navigation_button(ui, app.scope == scope && app.tag_filter.is_none(), name)
                     .on_hover_text(name)
                     .clicked()

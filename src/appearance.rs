@@ -1,3 +1,4 @@
+use crate::i18n::msg;
 use crate::{
     app::{config_file, write_atomic},
     i18n::{tr, Lang},
@@ -174,7 +175,7 @@ impl Appearance {
             self.preference = chosen;
             self.apply(ui.ctx());
             let path = config_file()
-                .ok_or_else(|| anyhow::anyhow!("Не найдена папка настроек"))?
+                .ok_or_else(|| anyhow::anyhow!(msg("error.config")))?
                 .with_file_name("theme");
             save(&path, chosen)?;
         }

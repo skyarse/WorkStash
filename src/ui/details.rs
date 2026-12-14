@@ -1,3 +1,4 @@
+use crate::i18n::msg;
 use crate::{
     app::{App, Draft, PromptFillState, SecretTask},
     appearance,
@@ -45,7 +46,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             .sections
             .iter()
             .find(|(sid, _)| *sid == entry.section)
-            .map(|(_, name)| name.as_str())
+            .map(|(id, name)| super::section_label(lang, *id, name))
             .unwrap_or(tr(lang, "nav.section_fallback"));
         ui.horizontal(|ui| {
             if !app.nav_history.is_empty() && ui.small_button(tr(lang, "nav.back")).clicked() {
@@ -153,7 +154,10 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
         }
         if is_n8n_remote {
             if ui
-                .button(tr(lang, "details.refresh_n8n"))
+                .add_enabled(
+                    !app.server_busy(),
+                    egui::Button::new(tr(lang, "details.refresh_n8n")),
+                )
                 .on_hover_text(tr(lang, "details.refresh_n8n_tip"))
                 .clicked()
             {
@@ -161,7 +165,7 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
             }
             if ui
                 .add_enabled(
-                    app.bulk_refresh_job.is_none(),
+                    !app.server_busy(),
                     egui::Button::new(tr(lang, "details.refresh_all_server")),
                 )
                 .on_hover_text(tr(lang, "details.refresh_all_server_tip"))
@@ -242,7 +246,7 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
             match lib.full_entry_text(id) {
                 Ok(Some(text)) => {
                     ctx.copy_text(text);
-                    app.status = "Текст скопирован".into();
+                    app.status = msg("status.text_copied").into();
                 }
                 Ok(None) => {}
                 Err(err) => app.status = format!("{err:#}"),
@@ -291,7 +295,7 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
                 .selected_detail
                 .as_ref()
                 .and_then(|d| d.summary.asset.as_deref())
-                .context("Файл недоступен")?;
+                .context(msg("error.file"))?;
             let path = asset_path(root, asset)?;
             if show_in_folder {
                 desktop::open_in_file_manager(&path)?;
@@ -382,12 +386,12 @@ fn show_credential_panel(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) 
 
     ui.separator();
     ui.label(tr(lang, "details.secret_heading"));
-    ui.add(
-        egui::TextEdit::singleline(&mut *app.secret)
-            .password(true)
-            .hint_text(tr(lang, "details.secret_hint")),
-    );
     let busy = app.has_credential_secret_job();
+    super::secret_field(
+        ui,
+        egui::TextEdit::singleline(&mut *app.secret).hint_text(tr(lang, "details.secret_hint")),
+        !busy,
+    );
     ui.horizontal_wrapped(|ui| {
         if ui
             .add_enabled(
@@ -408,11 +412,10 @@ fn show_credential_panel(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) 
             .add_enabled(!busy, egui::Button::new(tr(lang, "details.copy_secret")))
             .clicked()
         {
-            app.secret_jobs
-                .push(SecretTask::CopyCredential(desktop::read_secret_async(
-                    token.clone(),
-                    ctx.clone(),
-                )));
+            app.secret_jobs.push(SecretTask::CopyCredential(
+                token.clone(),
+                desktop::read_secret_async(token.clone(), ctx.clone()),
+            ));
         }
     });
 
@@ -449,10 +452,7 @@ fn show_workflow_credentials(app: &mut App, ui: &mut egui::Ui) -> bool {
             .default_open(true)
             .show(ui, |ui| {
                 for c in &detail.workflow_creds {
-                    let matching = app
-                        .entries
-                        .iter()
-                        .find(|e| e.kind == EntryKind::Credential && e.title == c.name);
+                    let matching = app.unique_credential(&c.name);
                     ui.horizontal(|ui| {
                         if let Some(card) = matching {
                             if ui.link(&c.name).clicked() {
@@ -576,7 +576,7 @@ fn default_export_filename(title: &str, kind: EntryKind, asset: Option<&str>) ->
     let stem = clean.trim().trim_matches('.');
     let stem = if stem.is_empty() { "export" } else { stem };
     let ext = match kind {
-        EntryKind::Note | EntryKind::Prompt | EntryKind::Joplin | EntryKind::Document => "md",
+        EntryKind::Note | EntryKind::Prompt | EntryKind::Joplin => "md",
         EntryKind::Workflow => "json",
         EntryKind::Table => {
             if asset.is_some_and(|a| a.to_ascii_lowercase().ends_with(".csv")) {
@@ -644,7 +644,7 @@ fn show_revisions(app: &mut App, ui: &mut egui::Ui) {
             .rollback_revision(entry_id, rev_id)
             .and_then(|()| app.reload());
         if res.is_ok() {
-            app.status = "Версия восстановлена".into();
+            app.status = msg("status.rolled_back").into();
         }
         app.report(res);
     }
@@ -730,10 +730,10 @@ fn show_skill_meta(app: &mut App, ui: &mut egui::Ui) {
                 .selected_detail
                 .as_ref()
                 .and_then(|d| d.summary.asset.as_deref())
-                .context("Папка навыка недоступна")?;
+                .context(msg("error.skill_folder"))?;
             let skill_dir = asset_path(root, asset)?;
             let target = skill_dir.join(&rel).canonicalize()?;
-            anyhow::ensure!(target.starts_with(&skill_dir), "Файл вне папки навыка");
+            anyhow::ensure!(target.starts_with(&skill_dir), msg("error.outside_skill"));
             desktop::open_path(target);
             Ok(())
         })();
@@ -851,7 +851,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                     Ok(table) => {
                         if let Some(cell) = table.show(ui, lang) {
                             ctx.copy_text(cell);
-                            app.status = "Значение ячейки скопировано".into();
+                            app.status = msg("status.cell_copied").into();
                         }
                     }
                     Err(err) => {
@@ -925,7 +925,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
                 Ok(None) => match lib.joplin_attachment(&batch, item_id) {
                     Ok(Some((path, _))) => desktop::open_path(path),
                     Ok(None) => {
-                        app.status = "Цель ссылки отсутствует в этом экспорте.".into();
+                        app.status = msg("error.link_missing").into();
                     }
                     Err(err) => app.status = format!("{err:#}"),
                 },

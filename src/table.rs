@@ -1,3 +1,4 @@
+use crate::i18n::{msg, msg_fmt};
 use crate::{
     i18n::{tr, tr_fmt, Lang},
     library::asset_path,
@@ -333,7 +334,10 @@ fn load_csv(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>, bool)> {
         }
         let row: Vec<String> = rec.iter().map(decode_utf8_or_cp1251).collect();
         while headers.len() < row.len() {
-            headers.push(format!("Колонка {}", headers.len() + 1));
+            headers.push(msg_fmt(
+                "table.column",
+                &[("count", &(headers.len() + 1).to_string())],
+            ));
         }
         rows.push(row);
     }
@@ -348,7 +352,7 @@ fn load_snapshot(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>, bool)> {
     let mut snapshot: Value = serde_json::from_reader(BufReader::new(fs::File::open(path)?))?;
     let raw_rows = snapshot["rows"]
         .as_array_mut()
-        .context("В сохранённой таблице нет строк")?;
+        .context(msg("error.no_rows"))?;
     let mut raw_rows = std::mem::take(raw_rows);
     let truncated = raw_rows.len() > MAX_PREVIEW_ROWS;
     raw_rows.truncate(MAX_PREVIEW_ROWS);

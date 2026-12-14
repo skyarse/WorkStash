@@ -1,3 +1,4 @@
+use crate::i18n::{msg, msg_fmt};
 use crate::model::{
     DraftRecord, EntryDetail, EntryKind, EntryRevision, EntrySummary, JoplinAttachment, JoplinMeta,
     N8nProfile, SkillMeta, WorkflowCredential,
@@ -14,7 +15,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 pub const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_IMPORT_FILES: usize = 10_000;
 pub const PREVIEW_LIMIT: usize = 64 * 1024;
@@ -29,7 +30,7 @@ pub struct Library {
 
 impl Library {
     pub fn open(parent: &Path) -> Result<Self> {
-        ensure!(parent.is_dir(), "Выберите существующую папку");
+        ensure!(parent.is_dir(), msg("error.folder"));
         let root = parent.canonicalize()?.join("WorkStash.library");
         fs::DirBuilder::new()
             .mode(0o700)
@@ -37,13 +38,22 @@ impl Library {
             .create(root.join("files"))?;
         let mut db = Connection::open(root.join("catalog.sqlite3"))?;
         db.busy_timeout(Duration::from_secs(5))?;
+        let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(version <= SCHEMA_VERSION, msg("error.newer_schema"));
         db.execute_batch(
             "PRAGMA foreign_keys = ON;
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;",
         )?;
-        migrate(&mut db, &root)?;
+        migrate(&mut db, &root, version)?;
         Ok(Self { root, db })
+    }
+
+    // Linux directory locks coordinate all library connections, including other processes.
+    pub fn asset_write_guard(&self) -> Result<fs::File> {
+        let files = fs::File::open(self.root.join("files"))?;
+        files.try_lock_shared().context(msg("error.backup_busy"))?;
+        Ok(files)
     }
 
     pub fn sections(&self) -> Result<Vec<(i64, String)>> {
@@ -56,30 +66,31 @@ impl Library {
 
     pub fn add_section(&self, name: &str) -> Result<i64> {
         let name = name.trim();
-        ensure!(!name.is_empty(), "Введите название раздела");
+        ensure!(!name.is_empty(), msg("error.section_name"));
         self.db
             .execute("INSERT INTO sections(name) VALUES(?)", [name])
-            .context("Не удалось создать раздел. Проверьте, свободно ли название")?;
+            .context(msg("error.section_create"))?;
         Ok(self.db.last_insert_rowid())
     }
 
     pub fn rename_section(&self, id: i64, name: &str) -> Result<()> {
         let name = name.trim();
-        ensure!(!name.is_empty(), "Введите название раздела");
-        ensure!(id != 1, "Раздел «Входящие» нельзя переименовать");
+        ensure!(!name.is_empty(), msg("error.section_name"));
+        ensure!(id != 1, msg("error.rename_inbox"));
         let affected = self
             .db
             .execute(
                 "UPDATE sections SET name = ? WHERE id = ?",
                 params![name, id],
             )
-            .context("Не удалось переименовать раздел. Проверьте, свободно ли название")?;
-        ensure!(affected == 1, "Раздел недоступен");
+            .context(msg("error.section_rename"))?;
+        ensure!(affected == 1, msg("error.section_missing"));
         Ok(())
     }
 
     pub fn delete_section(&mut self, id: i64, delete_entries: bool) -> Result<Vec<String>> {
-        ensure!(id != 1, "Раздел «Входящие» нельзя удалить");
+        let _guard = self.asset_write_guard()?;
+        ensure!(id != 1, msg("error.delete_inbox"));
         let tx = self.db.transaction()?;
         let entry_ids: Vec<i64> = {
             let mut stmt = tx.prepare("SELECT id FROM entries WHERE section = ?")?;
@@ -95,7 +106,7 @@ impl Library {
             DeleteCleanup::default()
         };
         let affected = tx.execute("DELETE FROM sections WHERE id = ?", [id])?;
-        ensure!(affected == 1, "Раздел недоступен");
+        ensure!(affected == 1, msg("error.section_missing"));
         tx.execute("UPDATE drafts SET section = 1 WHERE section = ?", [id])?;
         tx.commit()?;
 
@@ -148,18 +159,22 @@ impl Library {
     pub fn set_entry_tags(&mut self, entry_id: i64, tags: &[String]) -> Result<()> {
         let clean = normalize_tags(tags);
         let tx = self.db.transaction()?;
-        let row: Option<(String, String)> = tx
-            .query_row(
-                "SELECT title, body FROM entries WHERE id = ?",
-                [entry_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        let Some((title, body)) = row else {
-            bail!("Запись недоступна");
-        };
+        ensure!(
+            tx.prepare("SELECT 1 FROM entries WHERE id = ?")?
+                .exists([entry_id])?,
+            msg("error.entry")
+        );
         replace_entry_tags_tx(&tx, entry_id, &clean)?;
-        upsert_fts_row(&tx, entry_id, &title, &body, &clean)?;
+        let joined = clean.join(" ");
+        for sql in [
+            "UPDATE entries_fts SET tags = ? WHERE rowid = ?",
+            "UPDATE entries_fts_trigram SET tags = ? WHERE rowid = ?",
+        ] {
+            ensure!(
+                tx.execute(sql, params![&joined, entry_id])? == 1,
+                msg("error.entry")
+            );
+        }
         tx.commit()?;
         Ok(())
     }
@@ -246,6 +261,7 @@ impl Library {
     }
 
     pub fn rollback_revision(&mut self, entry_id: i64, revision_id: i64) -> Result<()> {
+        let _guard = self.asset_write_guard()?;
         let tx = self.db.transaction()?;
         let current: Option<(String, String, String, Option<String>, i64)> = tx
             .query_row(
@@ -255,7 +271,7 @@ impl Library {
             )
             .optional()?;
         let Some((kind_str, cur_title, cur_body, cur_asset, cur_updated)) = current else {
-            bail!("Запись недоступна");
+            bail!(msg("error.entry"));
         };
         let kind = EntryKind::from_db_str(&kind_str);
         let rev: Option<(String, String, String)> = tx
@@ -266,7 +282,7 @@ impl Library {
             )
             .optional()?;
         let Some((rev_title, rev_body, rev_asset)) = rev else {
-            bail!("Версия недоступна");
+            bail!(msg("error.revision"));
         };
         let rev_path = asset_path(&self.root, &rev_asset)?;
         let creds = if kind == EntryKind::Workflow {
@@ -292,7 +308,7 @@ impl Library {
                     cur_title,
                     cur_body,
                     old_asset,
-                    "До отката",
+                    msg("revision.before"),
                     cur_updated
                 ],
             )?;
@@ -314,22 +330,40 @@ impl Library {
     }
 
     pub fn backup_to_archive(&self, dest: &Path) -> Result<()> {
-        let parent = dest.parent().context("Не найдена папка назначения")?;
-        ensure!(parent.is_dir(), "Выберите существующую папку");
+        let parent = dest.parent().context(msg("error.destination"))?;
+        ensure!(parent.is_dir(), msg("error.folder"));
         let parent_real = parent.canonicalize()?;
         ensure!(
             !parent_real.starts_with(&self.root),
-            "Сохраните резервную копию вне папки библиотеки"
+            msg("error.backup_location")
         );
+        let guard = fs::File::open(self.root.join("files"))?;
+        guard.try_lock().context(msg("error.files_busy"))?;
         let staging = tempfile::tempdir()?;
         let db_copy = staging.path().join("catalog.sqlite3");
         let db_copy_str = db_copy
             .to_str()
-            .context("Временный путь не в UTF-8")?
+            .context(msg("error.temp_path"))?
             .replace('\'', "''");
         self.db
             .execute_batch(&format!("VACUUM INTO '{db_copy_str}';"))?;
 
+        // Validate the actual snapshot, including historical revisions and JEX attachments.
+        let copy =
+            Connection::open_with_flags(&db_copy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let mut refs = copy.prepare(
+            "SELECT asset FROM entries WHERE asset IS NOT NULL
+             UNION SELECT asset FROM entry_revisions
+             UNION SELECT asset FROM joplin_items WHERE asset IS NOT NULL
+             UNION SELECT archive FROM joplin_imports",
+        )?;
+        for relative in refs.query_map([], |row| row.get::<_, String>(0))? {
+            let relative = relative?;
+            ensure!(
+                asset_path(&self.root, &relative)? == self.root.join(relative),
+                msg("error.asset_path")
+            );
+        }
         let tmp_archive = tempfile::NamedTempFile::new_in(&parent_real)?;
         {
             let gz = flate2::write::GzEncoder::new(
@@ -337,11 +371,11 @@ impl Library {
                 flate2::Compression::default(),
             );
             let mut tar = tar::Builder::new(gz);
+            tar.append_dir("WorkStash.library", &self.root)?;
             tar.append_path_with_name(&db_copy, "WorkStash.library/catalog.sqlite3")?;
             let files_dir = self.root.join("files");
-            if files_dir.is_dir() {
-                append_dir_to_tar(&mut tar, &files_dir, &self.root)?;
-            }
+            tar.append_dir("WorkStash.library/files", &files_dir)?;
+            append_dir_to_tar(&mut tar, &files_dir, &self.root)?;
             let gz = tar.into_inner()?;
             gz.finish()?;
             tmp_archive.as_file().flush()?;
@@ -351,12 +385,12 @@ impl Library {
     }
 
     pub fn export_entry_file(&self, id: i64, dest: &Path) -> Result<()> {
-        let parent = dest.parent().context("Не найдена папка назначения")?;
-        ensure!(parent.is_dir(), "Выберите существующую папку");
+        let parent = dest.parent().context(msg("error.destination"))?;
+        ensure!(parent.is_dir(), msg("error.folder"));
         let parent_real = parent.canonicalize()?;
         ensure!(
             !parent_real.starts_with(&self.root),
-            "Выберите папку вне библиотеки WorkStash"
+            msg("error.external_folder")
         );
         let row: Option<(String, Option<String>)> = self
             .db
@@ -365,33 +399,24 @@ impl Library {
             })
             .optional()?;
         let Some((kind_str, asset)) = row else {
-            bail!("Запись недоступна");
+            bail!(msg("error.entry"));
         };
         let kind = EntryKind::from_db_str(&kind_str);
         if matches!(
             kind,
-            EntryKind::Note
-                | EntryKind::Prompt
-                | EntryKind::Joplin
-                | EntryKind::Document
-                | EntryKind::Skill
+            EntryKind::Note | EntryKind::Prompt | EntryKind::Joplin | EntryKind::Skill
         ) {
-            let text = self
-                .full_entry_text(id)?
-                .context("Текст записи недоступен")?;
+            let text = self.full_entry_text(id)?.context(msg("error.text"))?;
             crate::app::write_atomic(dest, text.as_bytes())?;
         } else if let Some(rel) = asset {
             let src = asset_path(&self.root, &rel)?;
-            ensure!(
-                src.is_file(),
-                "Экспорт файла доступен только для одиночных файлов"
-            );
+            ensure!(src.is_file(), msg("error.single_file"));
             let mut tmp = tempfile::NamedTempFile::new_in(&parent_real)?;
             let mut reader = fs::File::open(&src)?;
             std::io::copy(&mut reader, &mut tmp)?;
             tmp.persist(dest)?;
         } else {
-            bail!("У этой записи нет файла для экспорта");
+            bail!(msg("error.no_file"));
         }
         Ok(())
     }
@@ -419,11 +444,11 @@ impl Library {
     }
 
     pub fn export_skill(&self, id: i64, target_parent: &Path) -> Result<PathBuf> {
-        ensure!(target_parent.is_dir(), "Выберите существующую папку");
+        ensure!(target_parent.is_dir(), msg("error.folder"));
         let target_real = target_parent.canonicalize()?;
         ensure!(
             !target_real.starts_with(&self.root),
-            "Выберите папку вне библиотеки WorkStash"
+            msg("error.external_folder")
         );
         let row: Option<(String, Option<String>)> = self
             .db
@@ -432,21 +457,21 @@ impl Library {
             })
             .optional()?;
         let Some((kind_str, Some(rel))) = row else {
-            bail!("Навык недоступен");
+            bail!(msg("error.skill"));
         };
         ensure!(
             EntryKind::from_db_str(&kind_str) == EntryKind::Skill,
-            "Эта запись не является навыком"
+            msg("error.not_skill")
         );
         let src_dir = asset_path(&self.root, &rel)?;
-        let folder_name = src_dir
-            .file_name()
-            .context("Не удалось определить имя папки навыка")?;
+        let folder_name = src_dir.file_name().context(msg("error.skill_name"))?;
         let dest = target_real.join(folder_name);
         ensure!(
             !dest.exists() && fs::symlink_metadata(&dest).is_err(),
-            "Папка «{}» уже существует в выбранном каталоге",
-            folder_name.to_string_lossy()
+            msg_fmt(
+                "error.skill_exists",
+                &[("name", &folder_name.to_string_lossy())]
+            )
         );
         let mut total_bytes = 0u64;
         let mut total_files = 0usize;
@@ -718,6 +743,7 @@ impl Library {
     }
 
     pub fn delete_entries(&mut self, ids: &[i64]) -> Result<Vec<String>> {
+        let _guard = self.asset_write_guard()?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -792,8 +818,8 @@ impl Library {
         tags: &[String],
     ) -> Result<i64> {
         let title = title.trim();
-        ensure!(!title.is_empty(), "Введите название");
-        ensure!(kind.is_editable(), "Этот тип записи нельзя редактировать");
+        ensure!(!title.is_empty(), msg("error.title"));
+        ensure!(kind.is_editable(), msg("error.read_only"));
         let clean_tags = normalize_tags(tags);
         let now = unix_now();
         let tx = self.db.transaction()?;
@@ -803,7 +829,7 @@ impl Library {
                 .optional()?;
             let current = current
                 .map(|s| EntryKind::from_db_str(&s))
-                .context("Запись недоступна")?;
+                .context(msg("error.entry"))?;
             let allowed = matches!(
                 (current, kind),
                 (
@@ -812,7 +838,7 @@ impl Library {
                 ) | (EntryKind::Credential, EntryKind::Credential)
                     | (EntryKind::Joplin, EntryKind::Joplin)
             );
-            ensure!(allowed, "Запись недоступна");
+            ensure!(allowed, msg("error.entry"));
             tx.execute(
                 "UPDATE entries SET title = ?, body = ?, section = ?, kind = ?, updated_at = ?
                  WHERE id = ?",
@@ -836,22 +862,20 @@ impl Library {
     }
 
     pub fn import(&mut self, section: i64, path: &Path) -> Result<()> {
+        let _guard = self.asset_write_guard()?;
         let meta = fs::symlink_metadata(path)?;
-        ensure!(
-            !meta.is_symlink(),
-            "Выберите исходный файл вместо символической ссылки"
-        );
+        ensure!(!meta.is_symlink(), msg("error.symlink"));
         let source = path.canonicalize()?;
         ensure!(
             !self.root.starts_with(&source) && !source.starts_with(&self.root),
-            "Нельзя импортировать библиотеку в саму себя"
+            msg("error.recursive")
         );
         // Validate tree before copying any bytes so symlinks or giant folders fail fast.
         let mut total_bytes = 0u64;
         let mut total_files = 0usize;
         validate_source_tree(&source, &mut total_bytes, &mut total_files)?;
 
-        let name = source.file_name().context("У файла нет названия")?;
+        let name = source.file_name().context(msg("error.filename"))?;
         let files = self.root.join("files");
         let stage = tempfile::Builder::new()
             .prefix("item-")
@@ -908,7 +932,8 @@ impl Library {
         let relative = copy
             .strip_prefix(&self.root)?
             .to_str()
-            .context("Имя файла не в UTF-8")?;
+            .context(msg("error.filename_encoding"))?;
+        let indexed = index_body(&self.root, kind, Some(relative), &body)?;
         let now = unix_now();
         let tx = self.db.transaction()?;
         tx.execute(
@@ -918,7 +943,7 @@ impl Library {
         )?;
         let id = tx.last_insert_rowid();
         replace_workflow_credentials(&tx, id, &creds)?;
-        upsert_fts_row(&tx, id, &title, &body, &[])?;
+        upsert_fts_row(&tx, id, &title, &indexed, &[])?;
         tx.commit()?;
         let _ = stage.keep();
         Ok(())
@@ -932,28 +957,7 @@ impl Library {
         title: &str,
         value: &Value,
     ) -> Result<(i64, Option<String>)> {
-        let creds = if kind == EntryKind::Workflow {
-            extract_workflow_credentials(value)
-        } else {
-            Vec::new()
-        };
-        let body = if kind == EntryKind::Workflow {
-            workflow_summary(value)
-        } else {
-            format!("Строк: {}", value["rows"].as_array().map_or(0, Vec::len))
-        };
-        let files = self.root.join("files");
-        let stage = tempfile::Builder::new()
-            .prefix("snapshot-")
-            .tempdir_in(&files)?;
-        let file = stage.path().join("snapshot.json");
-        serde_json::to_writer_pretty(fs::File::create(&file)?, value)?;
-        let relative = file
-            .strip_prefix(&self.root)?
-            .to_str()
-            .context("Путь не в UTF-8")?
-            .to_owned();
-
+        let _guard = self.asset_write_guard()?;
         let now = unix_now();
         let tx = self.db.transaction()?;
         let previous: Option<(i64, String, String, Option<String>, i64)> = tx
@@ -964,18 +968,56 @@ impl Library {
             )
             .optional()?;
 
+        let old_value = previous
+            .as_ref()
+            .and_then(|row| row.3.as_deref())
+            .and_then(|rel| asset_path(&self.root, rel).ok())
+            .and_then(|p| fs::File::open(p).ok())
+            .and_then(|f| serde_json::from_reader::<_, Value>(std::io::BufReader::new(f)).ok());
+        if let Some((id, old_title, ..)) = &previous {
+            if old_title == title && old_value.as_ref() == Some(value) {
+                return Ok((*id, Some(msg("snapshot.same").into())));
+            }
+        }
+        let creds = if kind == EntryKind::Workflow {
+            extract_workflow_credentials(value)
+        } else {
+            Vec::new()
+        };
+        let body = if kind == EntryKind::Workflow {
+            workflow_summary(value)
+        } else {
+            msg_fmt(
+                "snapshot.rows",
+                &[(
+                    "count",
+                    &(value["rows"].as_array().map_or(0, Vec::len)).to_string(),
+                )],
+            )
+        };
+        let files = self.root.join("files");
+        let stage = tempfile::Builder::new()
+            .prefix("snapshot-")
+            .tempdir_in(&files)?;
+        let file = stage.path().join("snapshot.json");
+        let mut output = std::io::BufWriter::new(fs::File::create(&file)?);
+        serde_json::to_writer_pretty(&mut output, value)?;
+        output.flush()?;
+        let relative = file
+            .strip_prefix(&self.root)?
+            .to_str()
+            .context(msg("error.path_encoding"))?
+            .to_owned();
+
         let mut diff_summary = None;
         let mut pruned_assets = Vec::new();
         let entry_id = if let Some((existing_id, old_title, old_body, old_asset, old_updated)) =
             &previous
         {
             if let Some(old_rel) = old_asset {
-                let diff = asset_path(&self.root, old_rel)
-                    .ok()
-                    .and_then(|p| fs::read(p).ok())
-                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                let diff = old_value
                     .map(|old_val| crate::remote::diff_snapshots(kind, &old_val, value))
-                    .unwrap_or_else(|| "Обновлено".into());
+                    .unwrap_or_else(|| msg("snapshot.updated").into());
                 tx.execute(
                     "INSERT INTO entry_revisions(entry_id, title, body, asset, diff_summary, created_at)
                      VALUES(?, ?, ?, ?, ?, ?)",
@@ -1064,19 +1106,44 @@ impl Library {
         Ok((id, token))
     }
 
-    pub fn delete_n8n_profile(&self, id: i64) -> Result<Option<String>> {
-        let token = self
-            .db
+    pub fn delete_n8n_profile(&mut self, id: i64) -> Result<Option<String>> {
+        let tx = self.db.transaction()?;
+        let token = tx
             .query_row(
-                "SELECT credential_token FROM n8n_profiles WHERE id = ?",
+                "DELETE FROM n8n_profiles WHERE id = ? RETURNING credential_token",
                 [id],
                 |r| r.get::<_, Option<String>>(0),
             )
             .optional()?
             .flatten();
-        self.db
-            .execute("DELETE FROM n8n_profiles WHERE id = ?", [id])?;
+        if let Some(token) = &token {
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_secret_deletions VALUES (?)",
+                [token],
+            )?;
+        }
+        tx.commit()?;
         Ok(token)
+    }
+
+    pub fn pending_deletions(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .db
+            .prepare("SELECT token FROM pending_secret_deletions")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn confirm_deletions(&mut self, tokens: &[String]) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for token in tokens {
+            tx.execute(
+                "DELETE FROM pending_secret_deletions WHERE token = ?",
+                [token],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn imported_sources(&self) -> Result<HashSet<String>> {
@@ -1099,10 +1166,7 @@ pub fn draft_slot(id: Option<i64>, kind: EntryKind) -> String {
 pub fn asset_path(root: &Path, relative: &str) -> Result<PathBuf> {
     let files_root = root.join("files").canonicalize()?;
     let path = root.join(relative).canonicalize()?;
-    ensure!(
-        path.starts_with(&files_root),
-        "Копия находится вне библиотеки"
-    );
+    ensure!(path.starts_with(&files_root), msg("error.outside_library"));
     Ok(path)
 }
 
@@ -1128,7 +1192,7 @@ fn move_entries_tx(tx: &Transaction<'_>, ids: &[i64], section: i64) -> Result<()
                 "UPDATE entries SET section = ? WHERE id = ?",
                 params![section, id]
             )? == 1,
-            "Запись недоступна"
+            msg("error.entry")
         );
         tx.execute(
             "UPDATE drafts SET section = ? WHERE slot = ?",
@@ -1160,6 +1224,10 @@ fn delete_entries_tx(tx: &Transaction<'_>, ids: &[i64]) -> Result<DeleteCleanup>
         };
         cleanup.deleted_ids.push(id);
         if EntryKind::from_db_str(&kind_str) == EntryKind::Credential {
+            tx.execute(
+                "INSERT OR IGNORE INTO pending_secret_deletions VALUES (?)",
+                [&token],
+            )?;
             cleanup.secret_tokens.push(token);
         }
         if let Some(rel) = asset {
@@ -1291,9 +1359,8 @@ pub fn delete_fts_row(tx: &Transaction<'_>, id: i64) -> Result<()> {
     Ok(())
 }
 
-fn migrate(db: &mut Connection, root: &Path) -> Result<()> {
-    let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if version >= SCHEMA_VERSION {
+fn migrate(db: &mut Connection, root: &Path, version: i32) -> Result<()> {
+    if version == SCHEMA_VERSION {
         return Ok(());
     }
     let tx = db.transaction()?;
@@ -1357,6 +1424,7 @@ fn migrate(db: &mut Connection, root: &Path) -> Result<()> {
             PRIMARY KEY(entry_id, cred_name, cred_type, cred_id)
          );
          CREATE INDEX IF NOT EXISTS idx_workflow_cred_name ON workflow_credentials(cred_name);
+         CREATE TABLE IF NOT EXISTS pending_secret_deletions(token TEXT PRIMARY KEY);
          CREATE TABLE IF NOT EXISTS n8n_profiles(
             id INTEGER PRIMARY KEY,
             name TEXT NOT NULL,
@@ -1416,67 +1484,69 @@ fn migrate(db: &mut Connection, root: &Path) -> Result<()> {
         [],
     )?;
 
-    // Normalize legacy Russian/mixed kind labels to stable ASCII keys.
-    for (legacy, canonical) in [
-        ("Заметка", "note"),
-        ("Промпт", "prompt"),
-        ("Credential", "credential"),
-        ("Joplin", "joplin"),
-        ("Workflow", "workflow"),
-        ("Таблица", "table"),
-        ("Навык", "skill"),
-        ("Папка", "folder"),
-        ("Документ", "document"),
-        ("Файл", "file"),
-    ] {
-        tx.execute(
-            "UPDATE entries SET kind = ? WHERE kind = ?",
-            params![canonical, legacy],
-        )?;
-        tx.execute(
-            "UPDATE drafts SET kind = ? WHERE kind = ?",
-            params![canonical, legacy],
-        )?;
-    }
+    if version < 4 {
+        // Normalize legacy Russian/mixed kind labels to stable ASCII keys.
+        for (legacy, canonical) in [
+            ("Заметка", "note"),
+            ("Промпт", "prompt"),
+            ("Credential", "credential"),
+            ("Joplin", "joplin"),
+            ("Workflow", "workflow"),
+            ("Таблица", "table"),
+            ("Навык", "skill"),
+            ("Папка", "folder"),
+            ("Документ", "document"),
+            ("Файл", "file"),
+        ] {
+            tx.execute(
+                "UPDATE entries SET kind = ? WHERE kind = ?",
+                params![canonical, legacy],
+            )?;
+            tx.execute(
+                "UPDATE drafts SET kind = ? WHERE kind = ?",
+                params![canonical, legacy],
+            )?;
+        }
 
-    // Backfill workflow_credentials for existing workflow entries.
-    let workflows: Vec<(i64, Option<String>, String)> = {
-        let mut stmt = tx.prepare("SELECT id, asset, body FROM entries WHERE kind = 'workflow'")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    for (id, asset, body) in workflows {
-        let mut creds = Vec::new();
-        if let Some(rel) = asset {
-            if let Ok(path) = asset_path(root, &rel) {
-                if let Ok(bytes) = fs::read(path) {
-                    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                        creds = extract_workflow_credentials(&val);
+        // Backfill workflow_credentials for existing workflow entries.
+        let workflows: Vec<(i64, Option<String>, String)> = {
+            let mut stmt =
+                tx.prepare("SELECT id, asset, body FROM entries WHERE kind = 'workflow'")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (id, asset, body) in workflows {
+            let mut creds = Vec::new();
+            if let Some(rel) = asset {
+                if let Ok(path) = asset_path(root, &rel) {
+                    if let Ok(bytes) = fs::read(path) {
+                        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+                            creds = extract_workflow_credentials(&val);
+                        }
                     }
                 }
             }
+            if creds.is_empty() {
+                creds = parse_legacy_workflow_creds(&body);
+            }
+            replace_workflow_credentials(&tx, id, &creds)?;
         }
-        if creds.is_empty() {
-            creds = parse_legacy_workflow_creds(&body);
-        }
-        replace_workflow_credentials(&tx, id, &creds)?;
-    }
 
-    let draft_cols: HashSet<String> = {
-        let mut stmt = tx.prepare("PRAGMA table_info(drafts)")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    if !draft_cols.contains("tags") {
+        let draft_cols: HashSet<String> = {
+            let mut stmt = tx.prepare("PRAGMA table_info(drafts)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if !draft_cols.contains("tags") {
+            tx.execute(
+                "ALTER TABLE drafts ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
+                [],
+            )?;
+        }
+
+        // Backfill unified entry_tags from imported Joplin tags (schema v3).
         tx.execute(
-            "ALTER TABLE drafts ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
-            [],
-        )?;
-    }
-
-    // Backfill unified entry_tags from imported Joplin tags (schema v3).
-    tx.execute(
-        "INSERT OR IGNORE INTO entry_tags(entry_id, tag)
+            "INSERT OR IGNORE INTO entry_tags(entry_id, tag)
          SELECT note_item.entry_id, trim(t.title)
          FROM joplin_items rel
          JOIN joplin_items t
@@ -1487,22 +1557,27 @@ fn migrate(db: &mut Connection, root: &Path) -> Result<()> {
          WHERE rel.kind = 6
            AND note_item.entry_id IS NOT NULL
            AND trim(t.title) != ''",
-        [],
-    )?;
-
+            [],
+        )?;
+    }
     // Rebuild FTS indexes cleanly (both unicode61 and trigram).
     tx.execute("DELETE FROM entries_fts", [])?;
     tx.execute("DELETE FROM entries_fts_trigram", [])?;
-    let all_entries: Vec<(i64, String, String)> = {
-        let mut stmt = tx.prepare("SELECT id, title, body FROM entries")?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-    for (id, title, body) in all_entries {
-        let tags = load_entry_tags(&tx, id)?;
-        upsert_fts_row(&tx, id, &title, &body, &tags)?;
+    {
+        let mut stmt = tx.prepare("SELECT id, title, body, kind, asset FROM entries")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            let title: String = row.get(1)?;
+            let preview: String = row.get(2)?;
+            let kind = EntryKind::from_db_str(&row.get::<_, String>(3)?);
+            let asset: Option<String> = row.get(4)?;
+            let body = index_body(root, kind, asset.as_deref(), &preview)
+                .unwrap_or(std::borrow::Cow::Borrowed(&preview));
+            let tags = load_entry_tags(&tx, id)?;
+            upsert_fts_row(&tx, id, &title, &body, &tags)?;
+        }
     }
-
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -1623,12 +1698,35 @@ pub fn workflow_summary(v: &Value) -> String {
         .iter()
         .map(|c| format!("{} · {} ({})", c.name, c.cred_type, c.cred_id))
         .collect();
-    format!(
-        "Узлы ({})\n{}\n\nCredentials\n{}",
-        nodes.len(),
-        nodes.join("\n"),
-        cred_lines.join("\n")
+    msg_fmt(
+        "snapshot.nodes",
+        &[
+            ("count", &nodes.len().to_string()),
+            ("nodes", &nodes.join("\n")),
+            ("credentials", &cred_lines.join("\n")),
+        ],
     )
+}
+
+fn index_body<'a>(
+    root: &Path,
+    kind: EntryKind,
+    asset: Option<&str>,
+    preview: &'a str,
+) -> Result<std::borrow::Cow<'a, str>> {
+    if let Some(rel) = asset.filter(|_| matches!(kind, EntryKind::Document | EntryKind::Skill)) {
+        let path = if kind == EntryKind::Skill {
+            asset_path(root, &format!("{rel}/SKILL.md"))?
+        } else {
+            asset_path(root, rel)?
+        };
+        if path.metadata()?.len() > PREVIEW_LIMIT as u64 {
+            let text = String::from_utf8(fs::read(path)?)
+                .unwrap_or_else(|err| String::from_utf8_lossy(err.as_bytes()).into_owned());
+            return Ok(text.into());
+        }
+    }
+    Ok(preview.into())
 }
 
 fn preview(path: &Path) -> Result<String> {
@@ -1673,18 +1771,18 @@ fn validate_source_tree(src: &Path, total_bytes: &mut u64, total_files: &mut usi
         *total_files += 1;
         ensure!(
             *total_files <= MAX_IMPORT_FILES,
-            "Слишком много файлов для импорта (лимит {MAX_IMPORT_FILES})"
+            msg_fmt(
+                "error.file_count",
+                &[("limit", &MAX_IMPORT_FILES.to_string())]
+            )
         );
         *total_bytes = total_bytes.saturating_add(meta.len());
-        ensure!(
-            *total_bytes <= MAX_IMPORT_BYTES,
-            "Размер импорта превышает 512 МиБ"
-        );
+        ensure!(*total_bytes <= MAX_IMPORT_BYTES, msg("error.import_size"));
     } else {
-        bail!(
-            "Ссылки и специальные файлы не импортируются: {}",
-            src.display()
-        );
+        bail!(msg_fmt(
+            "error.special_file",
+            &[("path", &src.display().to_string())]
+        ));
     }
     Ok(())
 }
@@ -1700,10 +1798,10 @@ fn copy_item(src: &Path, dst: &Path) -> Result<()> {
     } else if t.is_file() {
         fs::copy(src, dst)?;
     } else {
-        bail!(
-            "Ссылки и специальные файлы не импортируются: {}",
-            src.display()
-        );
+        bail!(msg_fmt(
+            "error.special_file",
+            &[("path", &src.display().to_string())]
+        ));
     }
     Ok(())
 }
@@ -1858,10 +1956,12 @@ fn append_dir_to_tar<W: Write>(
         let child = child?;
         let path = child.path();
         let meta = fs::symlink_metadata(&path)?;
-        if meta.is_symlink() {
-            continue;
-        }
+        ensure!(meta.is_dir() || meta.is_file(), msg("error.asset_path"));
         if meta.is_dir() {
+            tar.append_dir(
+                Path::new("WorkStash.library").join(path.strip_prefix(lib_root)?),
+                &path,
+            )?;
             append_dir_to_tar(tar, &path, lib_root)?;
         } else if meta.is_file() {
             let rel = path.strip_prefix(lib_root)?;
@@ -2154,6 +2254,15 @@ mod tests {
         assert_eq!(lib.full_entry_text(doc_entry.id)?.unwrap(), big);
         assert_eq!(lib.full_entry_text(skill_entry.id)?.unwrap(), big);
         assert_eq!(wf_entry.title, "blank-name.json");
+        assert_eq!(lib.search_ids("TAIL-MARKER")?.len(), 2);
+        lib.set_entry_tags(doc_entry.id, &["new".into()])?;
+        assert_eq!(lib.search_ids("TAIL-MARKER")?.len(), 2);
+        lib.db.pragma_update(None, "user_version", 4)?;
+        drop(lib);
+        assert_eq!(
+            Library::open(dir.path())?.search_ids("TAIL-MARKER")?.len(),
+            2
+        );
         Ok(())
     }
 
@@ -2316,6 +2425,116 @@ mod tests {
         lib.export_entry_file(tbl_id, &json_out)?;
         let exported_json: Value = serde_json::from_str(&fs::read_to_string(&json_out)?)?;
         assert_eq!(exported_json["rows"].as_array().unwrap().len(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn unchanged_refresh_preserves_revision_history() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut lib = Library::open(d.path())?;
+        let (id, _) = lib.snapshot(
+            1,
+            EntryKind::Workflow,
+            "example",
+            "original",
+            &serde_json::json!({"nodes":[]}),
+        )?;
+        for _ in 0..6 {
+            lib.snapshot(
+                1,
+                EntryKind::Workflow,
+                "example",
+                "changed",
+                &serde_json::json!({"nodes":[{"name":"new"}]}),
+            )?;
+        }
+        assert!(lib
+            .entry_revisions(id)?
+            .iter()
+            .any(|r| r.title == "original"));
+        Ok(())
+    }
+
+    #[test]
+    fn document_export_preserves_original_encoding() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut lib = Library::open(d.path())?;
+        let f = d.path().join("input.txt");
+        let out = d.path().join("output.txt");
+        fs::write(&f, [0xcf, 0xf0])?;
+        lib.import(1, &f)?;
+        lib.export_entry_file(lib.entry_summaries()?[0].id, &out)?;
+        assert_eq!(fs::read(out)?, fs::read(f)?);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_restores_empty_directories() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut lib = Library::open(d.path())?;
+        let f = d.path().join("project");
+        fs::create_dir(&f)?;
+        lib.import(1, &f)?;
+        let rel = lib.entry_summaries()?[0].asset.clone().unwrap();
+        let out = d.path().join("backup.tar.gz");
+        lib.backup_to_archive(&out)?;
+        let dest = tempfile::tempdir()?;
+        tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(out)?))
+            .unpack(dest.path())?;
+        let restored = Library::open(dest.path())?;
+        assert!(restored.root.join(rel).is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn backup_excludes_concurrent_writers_and_rejects_missing_assets() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let other = Library::open(dir.path())?;
+        let dest = dir.path().join("backup.tar.gz");
+        fs::write(&dest, b"previous")?;
+        let writer = lib.asset_write_guard()?;
+        assert!(other.backup_to_archive(&dest).is_err());
+        drop(writer);
+        let source = dir.path().join("file.md");
+        fs::write(&source, "example")?;
+        lib.import(1, &source)?;
+        let entry = &lib.entry_summaries()?[0];
+        let backup = fs::File::open(other.root.join("files"))?;
+        backup.try_lock()?;
+        assert!(lib.delete_entries(&[entry.id]).is_err());
+        drop(backup);
+        fs::remove_file(lib.root.join(entry.asset.as_ref().unwrap()))?;
+        assert!(other.backup_to_archive(&dest).is_err());
+        assert_eq!(fs::read(dest)?, b"previous");
+        Ok(())
+    }
+
+    #[test]
+    fn deletion_queue_survives_restart_until_keyring_confirms() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let section = lib.add_section("Test")?;
+        lib.save_text(None, section, EntryKind::Credential, "example", "", &[])?;
+        let (pid, token) = lib.save_n8n_profile("example", "https://n8n.example")?;
+        lib.delete_n8n_profile(pid)?;
+        let tokens = lib.delete_section(section, true)?;
+        drop(lib);
+        let mut reopened = Library::open(dir.path())?;
+        assert_eq!(reopened.pending_deletions()?.len(), 2);
+        reopened.confirm_deletions(&tokens)?;
+        assert_eq!(reopened.pending_deletions()?, vec![token]);
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_future_schema() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lib = Library::open(dir.path())?;
+        lib.db
+            .pragma_update(None, "user_version", SCHEMA_VERSION + 1)?;
+        drop(lib);
+        assert!(Library::open(dir.path()).is_err());
         Ok(())
     }
 }

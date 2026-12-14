@@ -1,8 +1,8 @@
 use crate::{
-    app::{App, SecretTask},
+    app::App,
     appearance,
     catalog::Scope,
-    desktop::{self, Picker},
+    desktop::Picker,
     i18n::{tr, tr_fmt, LangPreference},
     model::EntryKind,
     panel::Panel,
@@ -67,6 +67,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.radio_value(&mut chosen_lang, LangPreference::En, "English");
             if chosen_lang != app.lang_pref {
                 app.lang_pref = chosen_lang;
+                crate::i18n::set_message_language(app.lang());
                 let r = chosen_lang.save_default();
                 app.report(r);
             }
@@ -106,7 +107,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let result = (|| -> Result<()> {
                     let library = app.library.as_ref().unwrap();
                     let id = if rename {
-                        let id = app.scope.section().context("Раздел недоступен")?;
+                        let id = app
+                            .scope
+                            .section()
+                            .context(tr(lang, "error.section_missing"))?;
                         library.rename_section(id, &app.section_name)?;
                         id
                     } else {
@@ -125,12 +129,19 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         }
         Panel::DeleteSection => {
             ui.strong(tr(lang, "popup.delete_section_title"));
-            let busy = app.import_job.is_some();
+            let busy = app.import_job.is_some() || app.has_credential_secret_job();
             if busy {
                 ui.label(
-                    RichText::new(tr(lang, "popup.delete_section_busy"))
-                        .small()
-                        .weak(),
+                    RichText::new(tr(
+                        lang,
+                        if app.import_job.is_some() {
+                            "popup.delete_section_busy"
+                        } else {
+                            "status.secret_busy"
+                        },
+                    ))
+                    .small()
+                    .weak(),
                 );
             } else {
                 ui.label(
@@ -162,9 +173,12 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 app.panel = None;
             }
             if let Some(delete_entries) = action {
+                if !app.flush_draft_now() {
+                    return;
+                }
                 let deleted_id = app.scope.section();
                 let result = (|| -> Result<Vec<String>> {
-                    let id = deleted_id.context("Раздел недоступен")?;
+                    let id = deleted_id.context(tr(lang, "error.section_missing"))?;
                     app.library
                         .as_mut()
                         .unwrap()
@@ -172,11 +186,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 })();
                 match result {
                     Ok(tokens) => {
-                        if !tokens.is_empty() {
-                            app.secret_jobs.push(SecretTask::Delete(
-                                desktop::delete_secrets_async(tokens, ctx.clone()),
-                            ));
-                        }
+                        app.queue_deletion(tokens, ctx);
                         if let (Some(did), Some(d)) = (deleted_id, app.draft.as_mut()) {
                             if d.section == did {
                                 if delete_entries && d.id.is_some() {
@@ -188,7 +198,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         }
                         app.panel = None;
                         app.switch_scope(Scope::All);
-                        app.status = "Раздел удалён".into();
+                        app.status = tr(lang, "status.section_deleted").into();
                         let r = app.reload();
                         app.report(r);
                     }
@@ -200,7 +210,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.strong(tr(lang, "popup.move_to_section"));
             let mut target = None;
             for (id, name) in &app.sections {
-                if ui.button(name).clicked() {
+                if ui.button(super::section_label(lang, *id, name)).clicked() {
                     target = Some(*id);
                 }
             }
@@ -217,7 +227,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             d.section = id;
                         }
                     }
-                    app.status = format!("Перемещено записей: {}", app.moving.len());
+                    app.status = tr_fmt(
+                        lang,
+                        "status.moved",
+                        &[("count", &app.moving.len().to_string())],
+                    );
                     app.panel = None;
                     app.marked.clear();
                     app.clear_selection();
@@ -244,7 +258,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             );
             ui.horizontal(|ui| {
                 if ui
-                    .add(appearance::danger_button(ui, tr(lang, "popup.delete")))
+                    .add_enabled(
+                        !app.has_credential_secret_job(),
+                        appearance::danger_button(ui, tr(lang, "popup.delete")),
+                    )
                     .clicked()
                 {
                     let ids = app.deleting.clone();
@@ -303,7 +320,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     }
                 });
                 if copied {
-                    app.status = "Заполненный промпт скопирован".into();
+                    app.status = tr(lang, "status.prompt_copied").into();
                 }
                 if close {
                     app.prompt_fill = None;

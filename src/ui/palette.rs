@@ -9,6 +9,7 @@ pub struct PaletteState {
     pub last_query: Option<String>,
     pub results: Vec<usize>,
     pub selected: usize,
+    pub restore_id: Option<i64>,
     pub just_opened: bool,
 }
 
@@ -33,7 +34,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         return;
     }
 
-    // Recompute search results only when query changed.
+    // The catalog can change while the palette is open, including during background imports.
     let need_refresh = app
         .palette
         .as_ref()
@@ -43,21 +44,32 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         let hits = if query.is_empty() {
             None
         } else {
-            app.library
-                .as_ref()
-                .and_then(|lib| lib.search_ids(&query).ok())
+            app.library.as_ref().map(|lib| {
+                lib.search_ids(&query).unwrap_or_else(|err| {
+                    app.status = crate::i18n::tr_fmt(
+                        lang,
+                        "error.search",
+                        &[("error", &format!("{err:#}"))],
+                    );
+                    Default::default()
+                })
+            })
         };
-        let mut results: Vec<usize> = app
+        let results: Vec<usize> = app
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| hits.as_ref().is_none_or(|h| h.contains(&e.id)))
             .map(|(idx, _)| idx)
+            .take(MAX_RESULTS)
             .collect();
-        results.truncate(MAX_RESULTS);
         if let Some(p) = app.palette.as_mut() {
             p.results = results;
-            p.selected = 0;
+            p.selected = p
+                .restore_id
+                .take()
+                .and_then(|id| p.results.iter().position(|&i| app.entries[i].id == id))
+                .unwrap_or(0);
             p.last_query = Some(query);
         }
     }
@@ -186,7 +198,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     }
 
     if let Some(id) = chosen_open {
-        app.tag_filter = None;
         app.navigate_to(id, Scope::All, None);
         should_close = true;
     } else if let Some(id) = chosen_copy {
@@ -194,7 +205,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             match lib.full_entry_text(id) {
                 Ok(Some(text)) => {
                     ctx.copy_text(text);
-                    app.status = "Текст скопирован".into();
+                    app.status = tr(lang, "status.text_copied").into();
                 }
                 Ok(None) => {}
                 Err(err) => app.status = format!("{err:#}"),

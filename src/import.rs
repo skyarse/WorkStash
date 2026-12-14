@@ -1,3 +1,4 @@
+use crate::i18n::msg_fmt;
 use crate::{joplin, library::Library};
 use anyhow::Result;
 use eframe::egui;
@@ -44,7 +45,16 @@ impl ImportJob {
                     ctx.request_repaint();
                 }
                 if added > 0 || failed > 0 {
-                    messages.insert(0, format!("Добавлено: {added}. Ошибок: {failed}."));
+                    messages.insert(
+                        0,
+                        msg_fmt(
+                            "status.import_result",
+                            &[
+                                ("added", &added.to_string()),
+                                ("failed", &failed.to_string()),
+                            ],
+                        ),
+                    );
                 }
                 Ok(messages.join("\n"))
             })();

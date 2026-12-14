@@ -15,6 +15,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     ui.heading(tr(lang, "server.heading"));
 
+    if app.server_busy() {
+        ui.disable();
+    }
     // Saved server profiles bar.
     if !app.n8n_profiles.is_empty() {
         ui.label(RichText::new(tr(lang, "server.saved")).small().weak());
@@ -40,12 +43,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         if let Some(profile) = pick_profile {
             if let Some(p) = app.server.as_mut() {
+                p.key = Default::default();
                 p.active_profile_id = Some(profile.id);
                 p.profile_name = profile.name;
                 p.base = profile.base_url;
                 p.choices.clear();
             }
             if let Some(token) = profile.credential_token {
+                ui.disable();
                 app.secret_jobs.push(SecretTask::LoadN8nProfile {
                     profile_id: profile.id,
                     rx: desktop::read_secret_async(token, ctx.clone()),
@@ -53,20 +58,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         if let Some(pid) = delete_profile {
-            if let Some(lib) = app.library.as_ref() {
+            if let Some(lib) = app.library.as_mut() {
                 match lib.delete_n8n_profile(pid) {
                     Ok(token) => {
-                        if let Some(tok) = token {
-                            app.secret_jobs.push(SecretTask::Delete(
-                                desktop::delete_secrets_async(vec![tok], ctx.clone()),
-                            ));
-                        }
                         if let Some(p) = app.server.as_mut() {
                             if p.active_profile_id == Some(pid) {
-                                p.active_profile_id = None;
+                                *p = Default::default();
                             }
                         }
                         app.n8n_profiles = lib.n8n_profiles().unwrap_or_default();
+                        app.queue_deletion(token.into_iter().collect(), &ctx);
                     }
                     Err(err) => app.status = format!("{err:#}"),
                 }
@@ -108,17 +109,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 )
                 .changed()
             {
+                p.key = Default::default();
                 p.active_profile_id = None;
                 p.choices.clear();
             }
             ui.label(tr(lang, "server.api_key"));
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut *p.key)
-                        .password(true)
-                        .desired_width(f32::INFINITY),
-                )
-                .changed()
+            if super::secret_field(
+                ui,
+                egui::TextEdit::singleline(&mut *p.key).desired_width(f32::INFINITY),
+                true,
+            )
+            .changed()
             {
                 p.active_profile_id = None;
                 p.choices.clear();

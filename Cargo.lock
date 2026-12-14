@@ -4529,6 +4529,7 @@ name = "workstash"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "arboard",
  "csv",
  "eframe",
  "egui_commonmark",

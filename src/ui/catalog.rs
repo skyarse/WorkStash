@@ -17,7 +17,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .sections
             .iter()
             .find(|s| s.0 == id)
-            .map_or(tr(lang, "nav.section_fallback"), |s| &s.1),
+            .map_or(tr(lang, "nav.section_fallback"), |s| {
+                super::section_label(lang, s.0, &s.1)
+            }),
     }
     .to_owned();
 
@@ -284,7 +286,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             match lib.full_entry_text(id) {
                 Ok(Some(text)) => {
                     ui.ctx().copy_text(text);
-                    app.status = "Текст скопирован".into();
+                    app.status = tr(lang, "status.text_copied").into();
                 }
                 Ok(None) => {}
                 Err(err) => app.status = format!("{err:#}"),
