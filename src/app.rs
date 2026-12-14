@@ -210,6 +210,7 @@ pub struct App {
     pub linked_workflows: Vec<(i64, i64, String)>,
     pub nav_history: Vec<NavEntry>,
     pub raw_text_view: bool,
+    pub changes: Option<Vec<String>>,
     pub markdown_cache: CommonMarkCache,
     pub query: String,
     pub section_name: String,
@@ -272,6 +273,7 @@ impl Default for App {
             linked_workflows: Vec::new(),
             nav_history: Vec::new(),
             raw_text_view: false,
+            changes: None,
             markdown_cache: CommonMarkCache::default(),
             query: String::new(),
             section_name: String::new(),
@@ -376,6 +378,7 @@ impl App {
             .collect();
         workspace.collapsed = self.desk.layout.collapsed.clone();
         self.pending_cleanup = !lib.pending_deletions()?.is_empty();
+        self.changes = None;
         self.vault = crate::vault::Vault::load(&lib)?;
         self.manager = Default::default();
         self.library = Some(lib);
@@ -1186,7 +1189,8 @@ impl App {
                     }
                     Picker::ExportSkill(entry_id) => self.start_export_skill(entry_id, path, ctx),
                     Picker::BackupLibrary => self.start_backup_library(path, ctx),
-                    Picker::ExportEntry { id, .. } => self.start_export_entry(id, path, ctx),
+                    Picker::ExportEntry { id, .. } => self.start_export_entry(id, path, ctx, false),
+                    Picker::Html(id) => self.start_export_entry(id, path, ctx, true),
                 };
                 self.report(res);
             }
@@ -1416,6 +1420,7 @@ impl App {
         entry_id: i64,
         dest: PathBuf,
         ctx: &egui::Context,
+        html: bool,
     ) -> Result<()> {
         ensure!(self.export_job.is_none(), msg("error.busy"));
         let lib = self.library.as_ref().context(msg("error.open_library"))?;
@@ -1428,7 +1433,13 @@ impl App {
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
             let res = Library::open(&parent)
-                .and_then(|lib| lib.export_entry_file(entry_id, &dest))
+                .and_then(|lib| {
+                    if html {
+                        crate::notebook::export(&lib, entry_id, &dest)
+                    } else {
+                        lib.export_entry_file(entry_id, &dest)
+                    }
+                })
                 .map(|()| msg_fmt("status.exported", &[("path", &dest.display().to_string())]));
             let _ = tx.send(res);
             ctx_clone.request_repaint();
@@ -1698,6 +1709,7 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.can_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        crate::notebook::changes(self, ctx);
         self.poll_draft_autosave(ctx);
         if !self.panel.is_some_and(|p| p.kind == Panel::PromptFill) {
             self.prompt_fill = None;
@@ -1831,6 +1843,24 @@ impl App {
                 .filter_map(|f| f.path.clone())
                 .collect()
         });
+        let mut paths = paths;
+        if let Some(d) = self
+            .draft
+            .as_mut()
+            .filter(|d| crate::workspace::versioned(d.kind))
+        {
+            paths.retain(|p| {
+                if !p.extension().and_then(|v| v.to_str()).is_some_and(|s| {
+                    matches!(s.to_ascii_lowercase().as_str(), "png" | "jpeg" | "jpg")
+                }) {
+                    return true;
+                }
+                if let Err(e) = self.editor.drop_image(self.library.as_ref().unwrap(), d, p) {
+                    self.status = e.to_string();
+                }
+                false
+            });
+        }
         if !paths.is_empty() {
             let r = self.import(paths, ctx);
             self.report(r);

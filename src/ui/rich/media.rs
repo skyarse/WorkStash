@@ -51,6 +51,14 @@ fn clipboard() -> Result<DynamicImage> {
     Ok(DynamicImage::ImageRgba8(data))
 }
 
+pub fn dropped(lib: &Library, slot: &str, path: &std::path::Path) -> Result<String> {
+    ensure!(
+        path.is_file() && path.metadata()?.len() <= LIMIT,
+        msg("rich.image_limit")
+    );
+    save(lib, slot, decode(&std::fs::read(path)?)?)
+}
+
 pub fn paste(lib: &Library, slot: &str) -> Result<String> {
     save(lib, slot, clipboard()?)
 }

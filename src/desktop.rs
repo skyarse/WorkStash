@@ -27,6 +27,7 @@ pub enum Picker {
     Schedule,
     Passwords,
     Library,
+    Html(i64),
     ExportSkill(i64),
     BackupLibrary,
     ExportEntry { id: i64, default_name: String },
@@ -59,6 +60,11 @@ pub fn choose_async(picker: Picker, ctx: egui::Context) -> mpsc::Receiver<Option
                 .set_title(msg("picker.backup"))
                 .set_file_name("WorkStash-backup.tar.gz")
                 .add_filter(msg("picker.tar_filter"), &["gz", "tgz"])
+                .save_file(),
+            Picker::Html(_) => dialog
+                .set_title(msg("book.html"))
+                .set_file_name("WorkStash.html")
+                .add_filter("HTML", &["html"])
                 .save_file(),
             Picker::ExportEntry { default_name, .. } => dialog
                 .set_title(msg("picker.entry"))

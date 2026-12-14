@@ -96,7 +96,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     show_joplin_meta(app, ui);
 
     ui.separator();
-    show_body(app, ui, ctx);
+    if app
+        .selected_detail
+        .as_ref()
+        .is_some_and(|d| d.summary.kind.supports_markdown())
+    {
+        crate::notebook::tools(app, ui);
+    }
+    if app.selected_detail.is_some() {
+        show_body(app, ui, ctx);
+    }
 }
 
 /// Returns `true` when the editor was opened and the caller should stop rendering details.
@@ -579,6 +588,7 @@ fn default_export_filename(title: &str, kind: EntryKind, asset: Option<&str>) ->
 
 fn show_revisions(app: &mut App, ui: &mut egui::Ui) {
     let lang = app.lang();
+    let mut compare = None;
     let mut rollback_id: Option<(i64, i64)> = None;
     {
         let Some(detail) = app.selected_detail.as_ref() else {
@@ -613,6 +623,12 @@ fn show_revisions(app: &mut App, ui: &mut egui::Ui) {
                                     .small()
                                     .color(appearance::secondary_text(ui)),
                             );
+                            if (crate::workspace::versioned(detail.summary.kind)
+                                || detail.summary.kind == EntryKind::Workflow)
+                                && ui.small_button(tr(lang, "book.compare")).clicked()
+                            {
+                                compare = Some((entry_id, rev.id, detail.summary.kind));
+                            }
                             if ui.small_button(tr(lang, "details.rollback")).clicked() {
                                 rollback_id = Some((entry_id, rev.id));
                             }
@@ -620,6 +636,12 @@ fn show_revisions(app: &mut App, ui: &mut egui::Ui) {
                     }
                 });
         });
+    }
+    if let Some((id, rev, kind)) = compare {
+        match crate::notebook::compare(app.library.as_ref().unwrap(), id, rev, kind) {
+            Ok(text) => app.changes = Some(text.lines().map(String::from).collect()),
+            Err(e) => app.status = e.to_string(),
+        }
     }
     if let Some((entry_id, rev_id)) = rollback_id {
         let res = app

@@ -22,6 +22,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             ui.label(RichText::new(tr(lang, "popup.create")).small());
             for kind in [
                 EntryKind::Note,
+                EntryKind::Prompt,
                 EntryKind::Credential,
                 EntryKind::Bookmark,
                 EntryKind::Snippet,
@@ -326,8 +327,20 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 );
                 ui.add_space(4.);
                 for var in &pf.vars {
-                    ui.label(RichText::new(var).strong().small());
-                    let val = pf.values.entry(var.clone()).or_default();
+                    let (name, values) = var.split_once('=').unwrap_or((var, ""));
+                    ui.label(RichText::new(name).strong().small());
+                    let val = pf.values.entry(var.clone()).or_insert_with(|| {
+                        values.split('|').next().unwrap_or("").trim().to_owned()
+                    });
+                    if values.contains('|') {
+                        egui::ComboBox::from_id_salt(("choices", var))
+                            .selected_text(&*val)
+                            .show_ui(ui, |ui| {
+                                for v in values.split('|').map(str::trim) {
+                                    ui.selectable_value(val, v.to_owned(), v);
+                                }
+                            });
+                    }
                     ui.add(
                         egui::TextEdit::singleline(val)
                             .desired_width(f32::INFINITY)

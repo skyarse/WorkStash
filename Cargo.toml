@@ -14,6 +14,8 @@ chacha20poly1305 = "0.10"
 hmac = "0.12"
 sha1 = "0.10"
 data-encoding = "2"
+pulldown-cmark = { version = "0.12", default-features = false, features = ["html"] }
+similar = "2"
 ashpd = { version = "0.11", default-features = false, features = ["async-std"] }
 async-channel = "2"
 egui_extras = { version = "0.31.1", default-features = false, features = ["syntect"] }

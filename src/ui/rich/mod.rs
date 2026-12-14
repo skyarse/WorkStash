@@ -18,6 +18,10 @@ use std::ops::Range;
 #[derive(Default)]
 pub struct Editor {
     source: bool,
+    split_view: bool,
+    find: String,
+    replace: String,
+    preview: CommonMarkCache,
     active: usize,
     selection: Range<usize>,
     field: Option<egui::Id>,
@@ -52,6 +56,9 @@ impl Editor {
             ui.spacing_mut().item_spacing = egui::vec2(4., 4.);
             ui.selectable_value(&mut self.source, false, tr(lang, "rich.visual"));
             ui.selectable_value(&mut self.source, true, "Markdown");
+            if self.source {
+                ui.checkbox(&mut self.split_view, tr(lang, "book.split"));
+            }
             if ui
                 .add_enabled(!self.undo.is_empty(), egui::Button::new("↶"))
                 .on_hover_text(tr(lang, "rich.undo"))
@@ -306,6 +313,86 @@ impl Editor {
         true
     }
 
+    pub fn drop_image(
+        &mut self,
+        lib: &Library,
+        d: &mut Draft,
+        path: &std::path::Path,
+    ) -> anyhow::Result<()> {
+        let text = media::dropped(lib, &draft_slot(d.id, d.kind), path)?;
+        self.remember(&d.body);
+        d.body.push_str(&format!("\n\n{text}\n"));
+        d.dirty_since = Some(std::time::Instant::now());
+        Ok(())
+    }
+    fn actions(&mut self, ui: &mut egui::Ui, d: &mut Draft, lang: Lang) -> bool {
+        let mut changed = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.menu_button(tr(lang, "book.find"), |ui| {
+                ui.add(TextEdit::singleline(&mut self.find).hint_text(tr(lang, "book.find")));
+                ui.add(TextEdit::singleline(&mut self.replace).hint_text(tr(lang, "book.replace")));
+                if !self.find.is_empty() {
+                    let n = d.body.matches(&self.find).count();
+                    let fits =
+                        d.body.len() + n.saturating_mul(self.replace.len()) <= 4 * 1024 * 1024;
+                    if ui
+                        .add_enabled(
+                            n > 0 && fits,
+                            egui::Button::new(format!("{} ({n})", tr(lang, "book.all"))),
+                        )
+                        .clicked()
+                    {
+                        self.remember(&d.body);
+                        d.body = d.body.replace(&self.find, &self.replace);
+                        changed = true;
+                        ui.close_menu();
+                    }
+                }
+            });
+            ui.menu_button(tr(lang, "book.insert"), |ui| {
+                for (key, value) in [
+                    ("book.tasks", "- [ ] …\n    - [ ] …"),
+                    ("book.callout", "> [!NOTE]\n> …"),
+                    ("book.outline", "# …\n\n## …\n\n- …\n    - …"),
+                    ("book.link", "[[…]]"),
+                    ("book.role", tr(lang, "book.role_template")),
+                    ("book.choices", "{{tone=brief|detailed}}"),
+                    ("book.input", "{{input}}"),
+                ] {
+                    if ui.button(tr(lang, key)).clicked() {
+                        self.remember(&d.body);
+                        d.body.push_str(&format!("\n\n{value}\n"));
+                        changed = true;
+                        ui.close_menu();
+                    }
+                }
+            });
+            if d.kind == crate::model::EntryKind::Prompt {
+                ui.menu_button(tr(lang, "book.model"), |ui| {
+                    for name in [
+                        "GPT", "Claude", "Gemini", "Llama", "Qwen", "DeepSeek", "Mistral",
+                    ] {
+                        if ui.button(name).clicked() && !d.tags.split(',').any(|t| t.trim() == name)
+                        {
+                            if !d.tags.trim().is_empty() {
+                                d.tags.push_str(", ");
+                            }
+                            d.tags.push_str(name);
+                            changed = true;
+                            ui.close_menu();
+                        }
+                    }
+                });
+                ui.weak(format!(
+                    "≈ {} {}",
+                    d.body.chars().count().div_ceil(4),
+                    tr(lang, "book.tokens")
+                ));
+            }
+        });
+        changed
+    }
+
     pub fn edit(
         &mut self,
         ui: &mut egui::Ui,
@@ -320,20 +407,62 @@ impl Editor {
         if large {
             self.source = true;
             ui.weak(tr(lang, "rich.large"));
-        } else if let Some(action) = self.toolbar(ui, lang) {
-            let image = if matches!(action, Action::Image) {
-                Some(media::paste(lib, &draft_slot(d.id, d.kind))?)
-            } else {
-                None
-            };
-            if matches!(action, Action::Style(_)) {
-                if let Some(id) = self.field {
-                    ui.memory_mut(|m| m.request_focus(id));
+        } else {
+            changed = self.actions(ui, d, lang);
+        }
+        if !large {
+            if let Some(action) = self.toolbar(ui, lang) {
+                let image = if matches!(action, Action::Image) {
+                    Some(media::paste(lib, &draft_slot(d.id, d.kind))?)
+                } else {
+                    None
+                };
+                if matches!(action, Action::Style(_)) {
+                    if let Some(id) = self.field {
+                        ui.memory_mut(|m| m.request_focus(id));
+                    }
                 }
+                changed |= self.change(&mut d.body, action, lang, image);
             }
-            changed = self.change(&mut d.body, action, lang, image);
         }
         let h = (ui.available_height() - 56.).max(136.);
+        if self.source && self.split_view && !large {
+            ui.columns(2, |cols| {
+                egui::ScrollArea::vertical()
+                    .id_salt("left-md")
+                    .max_height(h)
+                    .show(&mut cols[0], |ui| {
+                        let before = d.body.clone();
+                        if ui
+                            .add(
+                                TextEdit::multiline(&mut d.body)
+                                    .id_salt(("split", self.session))
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(9)
+                                    .code_editor(),
+                            )
+                            .changed()
+                        {
+                            self.remember(&before);
+                            changed = true;
+                        }
+                    });
+                egui::ScrollArea::vertical()
+                    .id_salt("right-md")
+                    .max_height(h)
+                    .show(&mut cols[1], |ui| {
+                        Reader {
+                            lang,
+                            lib,
+                            meta,
+                            images,
+                            cache: &mut self.preview,
+                        }
+                        .show(ui, &d.body);
+                    });
+            });
+            return Ok(changed);
+        }
         egui::ScrollArea::vertical()
             .id_salt(("note-body", self.source))
             .auto_shrink([false, true])
@@ -408,10 +537,20 @@ impl Editor {
                             }
                             Kind::Table => blocks::table(ui, old, lang),
                             Kind::Picture => {
-                                images.show(ui, lib, meta, blocks::picture(old).unwrap());
-                                ui.small_button(tr(lang, "rich.remove"))
-                                    .clicked()
-                                    .then(String::new)
+                                let (alt, mut width) = dimensions(old);
+                                let url = blocks::picture(old).unwrap();
+                                ui.scope(|ui| {
+                                    ui.set_max_width(width as f32);
+                                    images.show(ui, lib, meta, url);
+                                });
+                                let resize = ui
+                                    .add(egui::Slider::new(&mut width, 80..=960).suffix(" px"))
+                                    .changed();
+                                if ui.small_button(tr(lang, "rich.remove")).clicked() {
+                                    Some(String::new())
+                                } else {
+                                    resize.then(|| format!("![{alt}|{width}]({url})"))
+                                }
                             }
                             Kind::Text | Kind::Heading(_) | Kind::Task(_) => {
                                 let (n, prefix) = match block.kind {
@@ -525,19 +664,72 @@ pub struct Reader<'a> {
     pub cache: &'a mut CommonMarkCache,
     pub images: &'a mut Images,
 }
+fn dimensions(s: &str) -> (&str, u32) {
+    let alt = s
+        .trim()
+        .trim_start_matches("![")
+        .split_once("](")
+        .map_or("", |t| t.0);
+    alt.rsplit_once('|')
+        .and_then(|(name, w)| w.parse::<u32>().ok().map(|n| (name, n.clamp(80, 960))))
+        .unwrap_or((alt, 960))
+}
 impl Reader<'_> {
     pub fn show(&mut self, ui: &mut egui::Ui, source: &str) {
         if source.len() > 512 * 1024 {
             CommonMarkViewer::new().show(ui, self.cache, source);
             return;
         }
-        for (i, b) in split(source).into_iter().enumerate() {
+        let parts = split(source);
+        let mut heads = parts
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| matches!(b.kind, Kind::Heading(_)))
+            .peekable();
+        let mut jump = None;
+        if heads.peek().is_some() {
+            ui.menu_button(tr(self.lang, "book.contents"), |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(240.)
+                    .show(ui, |ui| {
+                        for (n, b) in heads.clone() {
+                            if ui.button(b.source).clicked() {
+                                jump = Some(n);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+            });
+        }
+        self.body(ui, &parts[..heads.peek().map_or(parts.len(), |t| t.0)]);
+        while let Some((n, b)) = heads.next() {
+            let end = heads.peek().map_or(parts.len(), |t| t.0);
+            let section = egui::CollapsingHeader::new(
+                egui::RichText::new(b.source.trim_start_matches('#').trim())
+                    .strong()
+                    .size(if b.source.starts_with("##") { 18. } else { 22. }),
+            )
+            .id_salt(("heading", n, b.source))
+            .default_open(true)
+            .show(ui, |ui| {
+                self.body(ui, &parts[n + 1..end]);
+            });
+            if jump == Some(n) {
+                section.header_response.scroll_to_me(Some(egui::Align::TOP));
+            }
+        }
+    }
+    fn body(&mut self, ui: &mut egui::Ui, parts: &[blocks::Block<'_>]) {
+        for (i, b) in parts.iter().enumerate() {
             ui.push_id(i, |ui| {
                 let s = b.source;
                 match b.kind {
                     Kind::Picture => {
-                        self.images
-                            .show(ui, self.lib, self.meta, blocks::picture(s).unwrap())
+                        ui.scope(|ui| {
+                            ui.set_max_width(dimensions(s).1 as f32);
+                            self.images
+                                .show(ui, self.lib, self.meta, blocks::picture(s).unwrap());
+                        });
                     }
                     Kind::Code => {
                         let (language, code) = code_parts(s);

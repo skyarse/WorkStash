@@ -10,6 +10,7 @@ mod joplin;
 mod launcher;
 mod library;
 mod model;
+mod notebook;
 mod panel;
 mod prompt;
 mod remote;
