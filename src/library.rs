@@ -1007,6 +1007,9 @@ impl Library {
         let body = &draft.body;
         let fields = &draft.fields;
         crate::model::expiry(&fields.expires)?;
+        if !fields.host.is_empty() || !fields.port.is_empty() {
+            crate::equipment::endpoint(fields)?;
+        }
         if kind == EntryKind::Bookmark || !fields.url.trim().is_empty() {
             crate::model::web_url(&fields.url)?;
         }
@@ -1060,8 +1063,15 @@ impl Library {
             params![serde_json::to_string(fields)?, saved],
         )?;
         let indexed = format!(
-            "{body}\n{}\n{}\n{}",
-            fields.url, fields.login, fields.language
+            "{body}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            fields.url,
+            fields.login,
+            fields.language,
+            fields.host,
+            fields.port,
+            fields.os,
+            fields.purpose,
+            fields.state
         );
         upsert_fts_row(&tx, saved, title, &indexed, &clean_tags)?;
         let slot = draft_slot(id, kind);

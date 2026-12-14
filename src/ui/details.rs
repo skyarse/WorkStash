@@ -84,6 +84,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if super::organize::links(app, ui) {
         return;
     }
+    crate::equipment::show(app, ui);
     if show_credential_panel(app, ui, ctx) {
         return;
     }
@@ -91,6 +92,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         return;
     }
     show_tags_bar(app, ui);
+    if app
+        .selected_detail
+        .as_ref()
+        .is_some_and(|d| d.summary.kind == EntryKind::Skill)
+        && app.skill.is_none()
+        && ui.button(tr(lang, "skill.edit_file")).clicked()
+    {
+        match crate::skills::Skill::edit(
+            app.library.as_ref().unwrap(),
+            app.selected_detail.as_ref().unwrap().summary.id,
+        ) {
+            Ok(skill) => app.skill = Some(skill),
+            Err(e) => app.status = e.to_string(),
+        }
+    }
     show_skill_meta(app, ui);
     show_revisions(app, ui);
     show_joplin_meta(app, ui);

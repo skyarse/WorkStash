@@ -210,6 +210,8 @@ pub struct App {
     pub linked_workflows: Vec<(i64, i64, String)>,
     pub nav_history: Vec<NavEntry>,
     pub raw_text_view: bool,
+    pub skill: Option<crate::skills::Skill>,
+    pub equipment: crate::equipment::Status,
     pub changes: Option<Vec<String>>,
     pub markdown_cache: CommonMarkCache,
     pub query: String,
@@ -273,6 +275,8 @@ impl Default for App {
             linked_workflows: Vec::new(),
             nav_history: Vec::new(),
             raw_text_view: false,
+            skill: None,
+            equipment: Default::default(),
             changes: None,
             markdown_cache: CommonMarkCache::default(),
             query: String::new(),
@@ -334,6 +338,7 @@ impl App {
     }
 
     pub fn load(&mut self, path: &Path) -> Result<()> {
+        ensure!(self.skill.is_none(), msg("skill.unfinished"));
         self.try_flush_draft()?;
         let lib = Library::open(path)?;
         let entries = lib.entry_summaries()?;
@@ -378,6 +383,7 @@ impl App {
             .collect();
         workspace.collapsed = self.desk.layout.collapsed.clone();
         self.pending_cleanup = !lib.pending_deletions()?.is_empty();
+        self.skill = None;
         self.changes = None;
         self.vault = crate::vault::Vault::load(&lib)?;
         self.manager = Default::default();
@@ -655,6 +661,7 @@ impl App {
     }
 
     pub fn load_selected_detail(&mut self, id: i64) {
+        self.equipment = Default::default();
         let Some(lib) = self.library.as_ref() else {
             return;
         };
@@ -1654,7 +1661,8 @@ impl App {
     }
 
     pub fn can_close(&mut self) -> bool {
-        if self.manager.transfer.is_some()
+        if self.skill.is_some()
+            || self.manager.transfer.is_some()
             || self.import_job.is_some()
             || self.export_job.is_some()
             || self.server_busy()
@@ -1709,6 +1717,7 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.can_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        crate::skills::window(self, ctx);
         crate::notebook::changes(self, ctx);
         self.poll_draft_autosave(ctx);
         if !self.panel.is_some_and(|p| p.kind == Panel::PromptFill) {

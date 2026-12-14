@@ -111,6 +111,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             .changed();
     }
     if d.kind == EntryKind::Credential {
+        if app.desk.enabled("desk.hosts") {
+            changed |= crate::equipment::edit(ui, &mut d.fields, lang);
+        }
         changed |= ui
             .add(
                 egui::TextEdit::singleline(&mut d.fields.login)
@@ -222,6 +225,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 || !d.body.is_empty()
                 || !d.fields.url.is_empty()
                 || !d.fields.login.is_empty()
+                || !d.fields.host.is_empty()
                 || !d.fields.expires.is_empty()
                 || !d.fields.language.is_empty()
                 || !d.tags.is_empty())

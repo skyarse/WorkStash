@@ -34,6 +34,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
             }
             ui.separator();
+            additional_entries(app, ui);
             ui.label(RichText::new(tr(lang, "popup.import")).small());
             for (key, picker) in [
                 ("popup.import_file", Picker::File),
@@ -392,5 +393,26 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         } else {
             ctx.request_repaint();
         }
+    }
+}
+
+fn additional_entries(app: &mut App, ui: &mut egui::Ui) {
+    let lang = app.lang();
+    if app.desk.enabled("desk.hosts") && ui.button(tr(lang, "desk.hosts")).clicked() {
+        app.new_draft(EntryKind::Credential);
+        if let Some(d) = app
+            .draft
+            .as_mut()
+            .filter(|d| d.kind == EntryKind::Credential && !d.restored && d.id.is_none())
+        {
+            d.fields.port = "22".into();
+        }
+    }
+    if app.desk.enabled("kind.prompt")
+        && app.skill.is_none()
+        && ui.button("SKILL.md · GitHub").clicked()
+    {
+        app.skill = Some(Default::default());
+        app.panel = None;
     }
 }

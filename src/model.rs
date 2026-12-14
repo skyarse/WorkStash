@@ -256,6 +256,11 @@ pub struct EntryFields {
     pub login: String,
     pub url: String,
     pub expires: String,
+    pub host: String,
+    pub port: String,
+    pub os: String,
+    pub purpose: String,
+    pub state: String,
     pub language: String,
 }
 
