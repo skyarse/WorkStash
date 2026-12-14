@@ -280,6 +280,12 @@ pub fn gate(app: &mut App, ctx: &egui::Context) -> bool {
 }
 fn lock(app: &mut App) {
     app.vault.key = None;
+    if let Some(server) = &mut app.server {
+        server.key = Default::default();
+    }
+    if let Some(flow) = &mut app.flow {
+        flow.forget_key();
+    }
     app.secret = Default::default();
     app.panel = None;
     app.palette = None;
@@ -404,7 +410,15 @@ pub fn fields(app: &mut App, ui: &mut egui::Ui) {
                         app.secret_clipboard =
                             Some((hash, wayland, Instant::now() + Duration::from_secs(30)));
                         ui.ctx().request_repaint_after(Duration::from_secs(30));
-                        app.status = tr(lang, "status.secret_wayland").into();
+                        app.status = tr(
+                            lang,
+                            if wayland {
+                                "status.secret_wayland"
+                            } else {
+                                "status.secret_fallback"
+                            },
+                        )
+                        .into();
                     }
                     Err(e) => app.status = e.to_string(),
                 }
@@ -422,7 +436,7 @@ pub fn import(app: &mut App, path: &Path) -> Result<()> {
     let section = app.scope.section().unwrap_or(1);
     let tx = app.library.as_mut().unwrap().db.transaction()?;
     let mut n = 0;
-    let mut add = |name: &str, user: &str, password: &str, url: &str| -> Result<()> {
+    let mut add = |name: &str, user: &str, password: &str, url: &str, group: &str| -> Result<()> {
         if name.trim().is_empty() || password.is_empty() {
             return Ok(());
         }
@@ -436,7 +450,11 @@ pub fn import(app: &mut App, path: &Path) -> Result<()> {
         })?;
         let (id,token):(i64,String)=tx.query_row("INSERT INTO entries(section,kind,title,fields,created_at,updated_at) VALUES(?1,'credential',?2,?3,?4,?4) RETURNING id,token",params![section,name,fields,unix_now()],|r|Ok((r.get(0)?,r.get(1)?)))?;
         store(&tx, k, id, &token, false, password)?;
-        crate::library::upsert_fts_row(&tx, id, name, user, &[])?;
+        let tags = crate::library::parse_tags_input(
+            &group.split_whitespace().collect::<Vec<_>>().join("-"),
+        );
+        crate::library::replace_entry_tags_tx(&tx, id, &tags)?;
+        crate::library::upsert_fts_row(&tx, id, name, user, &tags)?;
         n += 1;
         Ok(())
     };
@@ -446,6 +464,12 @@ pub fn import(app: &mut App, path: &Path) -> Result<()> {
     {
         let root: serde_json::Value =
             serde_json::from_reader(file).map_err(|_| anyhow::anyhow!(msg("safe.import_hint")))?;
+        let folders: std::collections::HashMap<_, _> = root["folders"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| Some((v["id"].as_str()?, v["name"].as_str()?)))
+            .collect();
         for v in root["items"].as_array().context(msg("safe.import_hint"))? {
             let login = &v["login"];
             if let (Some(name), Some(password)) = (v["name"].as_str(), login["password"].as_str()) {
@@ -454,6 +478,10 @@ pub fn import(app: &mut App, path: &Path) -> Result<()> {
                     login["username"].as_str().unwrap_or(""),
                     password,
                     login["uris"][0]["uri"].as_str().unwrap_or(""),
+                    v["folderId"]
+                        .as_str()
+                        .and_then(|id| folders.get(id).copied())
+                        .unwrap_or(""),
                 )?;
             }
         }
@@ -472,9 +500,16 @@ pub fn import(app: &mut App, path: &Path) -> Result<()> {
             col(&["password", "login_password"])?,
             col(&["url", "login_uri"])?,
         ];
+        let group = col(&["group", "folder"]).ok();
         for row in reader.records() {
             let row = row.map_err(|_| anyhow::anyhow!(msg("safe.import_hint")))?;
-            add(&row[cols[0]], &row[cols[1]], &row[cols[2]], &row[cols[3]])?;
+            add(
+                &row[cols[0]],
+                &row[cols[1]],
+                &row[cols[2]],
+                &row[cols[3]],
+                group.and_then(|i| row.get(i)).unwrap_or(""),
+            )?;
         }
     }
     ensure!(n > 0, msg("safe.import_hint"));
@@ -508,12 +543,13 @@ mod tests {
         let p = dir.path().join("accounts.csv");
         std::fs::write(
             &p,
-            "Title,Username,Password,URL\na,x,fictional_test_value,\nb,y,fictional_test_value,\n",
+            "Title,Username,Password,URL,Group\na,x,fictional_test_value,,ops\nb,y,fictional_test_value,,ops\n",
         )?;
         import(&mut app, &p)?;
         let db = &app.library.as_ref().unwrap();
         assert!(db.search_ids("fictional_test_value")?.is_empty());
         assert_eq!(duplicates(&db.db, &k)?.len(), 2);
+        assert!(app.entries.iter().all(|e| e.tags == ["ops"]));
         let mut v = Vault::load(db)?;
         assert!(v.locked());
         assert!(v

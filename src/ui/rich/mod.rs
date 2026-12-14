@@ -731,6 +731,25 @@ impl Reader<'_> {
                                 .show(ui, self.lib, self.meta, blocks::picture(s).unwrap());
                         });
                     }
+                    Kind::Text if s.trim_start().starts_with("> [!NOTE]") => {
+                        let body = s.trim_start().strip_prefix("> [!NOTE]").unwrap_or(s);
+                        let text = body
+                            .lines()
+                            .map(|line| {
+                                line.trim_start()
+                                    .strip_prefix('>')
+                                    .unwrap_or(line)
+                                    .trim_start()
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        egui::Frame::group(ui.style())
+                            .fill(ui.visuals().faint_bg_color)
+                            .show(ui, |ui| {
+                                ui.strong(tr(self.lang, "book.callout"));
+                                CommonMarkViewer::new().show(ui, self.cache, text.trim());
+                            });
+                    }
                     Kind::Code => {
                         let (language, code) = code_parts(s);
                         ui.horizontal_wrapped(|ui| {

@@ -17,6 +17,7 @@ use std::{
 pub struct Layout {
     pub tabs: Vec<i64>,
     pub notified_day: i64,
+    pub manual: bool,
     pub collapsed: HashSet<i64>,
     pub order: Vec<i64>,
     pub rows: Vec<i64>,
@@ -109,6 +110,8 @@ impl Desk {
                 st.visuals.selection.stroke.color = color;
                 st.visuals.selection.bg_fill = st.visuals.panel_fill.lerp_to_gamma(color, 0.36);
             }
+            st.text_styles
+                .insert(egui::TextStyle::Monospace, egui::FontId::monospace(13.));
             for font in st.text_styles.values_mut() {
                 font.size += s.size.clamp(-2, 4) as f32;
                 if s.mono {
@@ -150,9 +153,14 @@ impl App {
             .sort_by_key(|(id, _)| order.get(id).copied().unwrap_or(usize::MAX));
         d.deadlines.clear();
         if let Some(lib) = &self.library {
-            if let Ok(mut stmt)=lib.db.prepare("SELECT id,json_extract(fields,'$.expires') FROM entries WHERE kind='credential' AND trashed_at IS NULL AND json_valid(fields) AND date(json_extract(fields,'$.expires'))<=date('now','+14 days') ORDER BY 2"){
- if let Ok(rows)=stmt.query_map([],|r|Ok((r.get(0)?,r.get(1)?))){d.deadlines=rows.flatten().collect();}
- }
+            let deadlines = "SELECT id,json_extract(fields,'$.expires') FROM entries
+                WHERE kind='credential' AND trashed_at IS NULL AND json_valid(fields)
+                AND date(json_extract(fields,'$.expires'))<=date('now','+14 days') ORDER BY 2";
+            if let Ok(mut stmt) = lib.db.prepare(deadlines) {
+                if let Ok(rows) = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))) {
+                    d.deadlines = rows.flatten().collect();
+                }
+            }
         }
     }
 }
@@ -241,7 +249,16 @@ pub fn home(app: &mut App, ui: &mut egui::Ui) {
         }));
     }
     let lang = app.lang();
-    ui.heading(tr(lang, "desk.home"));
+    ui.horizontal(|ui| {
+        ui.heading(tr(lang, "desk.home"));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let add = ui.add_sized(
+                [112., 34.],
+                crate::appearance::primary_button(ui, tr(lang, "catalog.add")),
+            );
+            app.trigger(&add, crate::panel::Panel::Add);
+        });
+    });
     ui.weak(format!(
         "{} {}   ·   {} {}",
         tr(lang, "nav.sections"),
@@ -249,6 +266,27 @@ pub fn home(app: &mut App, ui: &mut egui::Ui) {
         tr(lang, "nav.all"),
         app.entries.len()
     ));
+    if app.palette.is_some() {
+        crate::ui::palette::show(app, ui);
+        return;
+    }
+    let mut query = String::new();
+    let hint = tr(lang, "catalog.search_hint").replace(
+        "Ctrl+K",
+        match app.desk.settings.jump_key.as_str() {
+            "J" => "Ctrl+J",
+            "G" => "Ctrl+G",
+            _ => "Ctrl+K",
+        },
+    );
+    let input = crate::ui::catalog::search_input(ui, &mut query, "home-find", &hint);
+    if input.gained_focus() || input.changed() {
+        app.palette = Some(crate::ui::palette::PaletteState {
+            query,
+            ..crate::ui::palette::PaletteState::open()
+        });
+        ui.ctx().request_repaint();
+    }
     ui.horizontal_wrapped(|ui| {
         for kind in [
             EntryKind::Note,

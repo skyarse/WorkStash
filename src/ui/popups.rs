@@ -333,9 +333,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 for var in &pf.vars {
                     let (name, values) = var.split_once('=').unwrap_or((var, ""));
                     ui.label(RichText::new(name).strong().small());
-                    let val = pf.values.entry(var.clone()).or_insert_with(|| {
-                        values.split('|').next().unwrap_or("").trim().to_owned()
-                    });
+                    let val = pf.values.entry(var.clone()).or_default();
                     if values.contains('|') {
                         egui::ComboBox::from_id_salt(("choices", var))
                             .selected_text(&*val)

@@ -477,7 +477,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-pub(super) fn search_input(
+pub(crate) fn search_input(
     ui: &mut egui::Ui,
     query: &mut String,
     id: &str,

@@ -81,7 +81,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             });
     }
     if let Some(tag) = toggle_tag {
-        if app.scope == Scope::Trash {
+        if app.desk.home || app.scope == Scope::Trash {
             app.switch_scope(Scope::All);
         }
         if app

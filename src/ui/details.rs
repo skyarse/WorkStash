@@ -16,8 +16,6 @@ use crate::{
 use anyhow::{Context, Result};
 use eframe::egui::{self, OutputCommand, RichText};
 
-use std::collections::HashMap;
-
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     super::organize::tabs(app, ui);
     if app.draft.is_some() {
@@ -390,10 +388,7 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
         if button.clicked() {
             let detail = app.selected_detail.as_ref().unwrap();
             let vars = prompt::extract_variables(&detail.body);
-            let mut values = HashMap::with_capacity(vars.len());
-            for v in &vars {
-                values.insert(v.clone(), String::new());
-            }
+            let values = prompt::initial_values(&vars);
             app.prompt_fill = Some(PromptFillState {
                 title: detail.summary.title.clone(),
                 template: detail.body.clone(),

@@ -59,9 +59,31 @@ pub fn render_template(template: &str, values: &HashMap<String, String>) -> Stri
     out
 }
 
+pub fn initial_values(vars: &[String]) -> HashMap<String, String> {
+    vars.iter()
+        .map(|var| {
+            let first = var
+                .split_once('=')
+                .map(|(_, choices)| choices.split('|').next().unwrap_or("").trim())
+                .unwrap_or_default();
+            (var.clone(), first.to_owned())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompt_defaults_and_choices_work_before_and_after_editing() {
+        let template = "{{name}} {{lang=Rust}} {{tone=short|long}} {{tone=short|long}}";
+        let mut vals = initial_values(&extract_variables(template));
+        assert_eq!(render_template(template, &vals), " Rust short short");
+        vals.insert("tone=short|long".into(), "long".into());
+        vals.insert("lang=Rust".into(), String::new());
+        assert_eq!(render_template(template, &vals), "  long long");
+    }
 
     #[test]
     fn extracts_unique_variables_in_order_and_renders() {

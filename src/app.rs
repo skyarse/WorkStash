@@ -357,6 +357,7 @@ impl App {
         if let Some(old_lib) = self.library.as_ref() {
             joplin::cleanup_html_previews(&old_lib.root);
         }
+        self.desk.layout.manual = self.sort == Sort::Manual;
         self.desk
             .save(self.library.as_ref().map(|l| &l.root), &self.workspace);
         self.desk.layout = self
@@ -365,6 +366,11 @@ impl App {
             .layouts
             .remove(&lib.root)
             .unwrap_or_default();
+        self.sort = if self.desk.layout.manual {
+            Sort::Manual
+        } else {
+            Sort::default()
+        };
         self.desk.home = self.desk.live;
         self.desk
             .settings
@@ -493,6 +499,7 @@ impl App {
         self.workspace
             .tabs
             .retain(|id| entries.iter().any(|e| e.id == *id));
+        self.desk.featured = None;
         self.entries = entries;
         self.trash = trash;
         self.catalog_view.invalidate();
@@ -611,7 +618,6 @@ impl App {
                 });
             }
         }
-        self.desk.home = false;
         self.scope = scope;
         self.kind_filter = kind_filter;
         self.tag_filter = None;
@@ -2010,7 +2016,7 @@ impl App {
                 if self.desk.hide_left && ui.button(i18n::tr(lang, "desk.left")).clicked() {
                     self.desk.hide_left = false;
                 }
-                if self.desk.home && self.palette.is_none() {
+                if self.desk.home {
                     crate::desk::home(self, ui);
                 } else if !wide
                     && self.palette.is_none()
@@ -2081,6 +2087,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_draft_now();
+        self.desk.layout.manual = self.sort == Sort::Manual;
         self.desk
             .save(self.library.as_ref().map(|l| &l.root), &self.workspace);
         if let Some(path) = config_file() {
@@ -2380,6 +2387,25 @@ mod ui_tests {
         let mut app = App::default();
         app.load(d.path())?;
         Ok((d, app))
+    }
+
+    #[test]
+    fn home_shortcuts_and_capture_preserve_a_draft() -> Result<()> {
+        let (_d, mut app) = test_app()?;
+        app.desk.home = true;
+        app.desk.settings.jump_key = "J".into();
+        let ctx = egui::Context::default();
+        catalog_frame(&mut app, &ctx, vec![]);
+        assert!(app.desk.featured.is_some());
+        catalog_frame(&mut app, &ctx, press(egui::Key::J, egui::Modifiers::CTRL));
+        assert!(app.palette.is_some());
+        app.palette = None;
+        app.new_draft(EntryKind::Note);
+        app.draft.as_mut().unwrap().body = "keep".into();
+        catalog_frame(&mut app, &ctx, press(egui::Key::N, egui::Modifiers::CTRL));
+        assert!(matches!(app.capture, crate::kde::Capture::Note { .. }));
+        assert_eq!(app.draft.as_ref().unwrap().body, "keep");
+        Ok(())
     }
 
     #[test]

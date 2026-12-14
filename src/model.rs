@@ -249,7 +249,7 @@ pub struct Draft {
     pub dirty_since: Option<std::time::Instant>,
 }
 
-/// Non-secret metadata only. Passwords and tokens belong in Secret Service.
+/// Non-secret metadata only. Store passwords and tokens in Secret Service or the encrypted vault.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct EntryFields {

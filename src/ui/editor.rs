@@ -50,7 +50,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .changed();
 
     ui.horizontal_wrapped(|ui| {
-        if matches!(d.kind, EntryKind::Note | EntryKind::Prompt) {
+        if matches!(d.kind, EntryKind::Note | EntryKind::Prompt)
+            && (d.kind == EntryKind::Prompt || app.desk.enabled("kind.prompt"))
+        {
             let mut prompt = d.kind == EntryKind::Prompt;
             if ui
                 .checkbox(&mut prompt, tr(lang, "editor.prompt_checkbox"))

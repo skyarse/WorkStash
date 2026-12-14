@@ -35,6 +35,10 @@ fn reference(v: &Value) -> Option<&str> {
     v.as_str().or_else(|| v["value"].as_str())
 }
 impl Flow {
+    pub fn forget_key(&mut self) {
+        self.key = Default::default();
+        self.review = false;
+    }
     pub fn busy(&self) -> bool {
         self.job.is_some()
     }
