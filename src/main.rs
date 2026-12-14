@@ -16,6 +16,7 @@ mod remote;
 mod smart;
 mod table;
 mod ui;
+mod vault;
 mod workspace;
 
 use app::App;

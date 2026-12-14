@@ -66,6 +66,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.separator();
             }
             crate::collections::panel(app, ui);
+            crate::vault::settings(app, ui);
             crate::desk::settings(app, ui);
             if let Some(a) = &mut app.appearance {
                 let r = a.settings(ui, lang);

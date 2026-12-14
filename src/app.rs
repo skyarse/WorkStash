@@ -197,6 +197,7 @@ pub struct App {
     sidebar_width: f32,
     pub desk: crate::desk::Desk,
     pub manager: crate::collections::Manager,
+    pub vault: crate::vault::Vault,
     pub sections: Vec<(i64, String)>,
     pub tags: Vec<(String, usize)>,
     pub n8n_profiles: Vec<N8nProfile>,
@@ -258,6 +259,7 @@ impl Default for App {
             sidebar_width: 252.,
             desk: Default::default(),
             manager: Default::default(),
+            vault: Default::default(),
             sections: Vec::new(),
             tags: Vec::new(),
             n8n_profiles: Vec::new(),
@@ -374,6 +376,7 @@ impl App {
             .collect();
         workspace.collapsed = self.desk.layout.collapsed.clone();
         self.pending_cleanup = !lib.pending_deletions()?.is_empty();
+        self.vault = crate::vault::Vault::load(&lib)?;
         self.manager = Default::default();
         self.library = Some(lib);
         self.entries = entries;
@@ -1157,6 +1160,7 @@ impl App {
                 let kind = job.kind.clone();
                 self.picker_job = None;
                 let res = match kind {
+                    Picker::Passwords => crate::vault::import(self, &path),
                     Picker::Schedule => {
                         if let Some(lib) = &self.library {
                             if path.starts_with(&lib.root) {
@@ -1656,6 +1660,21 @@ impl App {
             appearance.apply(ctx);
         }
         self.desk.appearance(ctx);
+        if self.vault.locked() {
+            self.poll_picker(ctx);
+        }
+        if crate::vault::gate(self, ctx) {
+            self.poll_secret_clipboard(ctx);
+            self.poll_secret(ctx);
+            self.poll_import();
+            self.poll_export();
+            self.poll_bulk_refresh();
+            self.poll_server(ctx);
+            if ctx.input(|i| i.viewport().close_requested()) && !self.can_close() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            return;
+        }
         if self.manage(ctx) {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1666,6 +1685,10 @@ impl App {
             self.panel = None;
         }
         self.poll_picker(ctx);
+        if self.vault.locked() {
+            ctx.request_repaint();
+            return;
+        }
         self.poll_secret(ctx);
         self.poll_secret_clipboard(ctx);
         self.poll_server(ctx);

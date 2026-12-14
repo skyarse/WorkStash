@@ -30,7 +30,11 @@ fn section_label(lang: Lang, id: i64, name: &str) -> &str {
     }
 }
 
-fn secret_field(ui: &mut egui::Ui, edit: egui::TextEdit<'_>, enabled: bool) -> egui::Response {
+pub(crate) fn secret_field(
+    ui: &mut egui::Ui,
+    edit: egui::TextEdit<'_>,
+    enabled: bool,
+) -> egui::Response {
     let response = ui.add_enabled(enabled, edit.password(true));
     // egui otherwise retains plain text for undo across credentials and server profiles.
     if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {

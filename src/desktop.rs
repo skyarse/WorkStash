@@ -10,6 +10,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub fn notify(message: &'static str) {
+    thread::spawn(move || {
+        let _ = Command::new("notify-send")
+            .args(["--", "WorkStash", message])
+            .status();
+    });
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Picker {
     File,
@@ -17,6 +25,7 @@ pub enum Picker {
     Joplin,
     NotebookFolder,
     Schedule,
+    Passwords,
     Library,
     ExportSkill(i64),
     BackupLibrary,
@@ -29,6 +38,9 @@ pub fn choose_async(picker: Picker, ctx: egui::Context) -> mpsc::Receiver<Option
     thread::spawn(move || {
         let dialog = rfd::FileDialog::new();
         let chosen = match picker {
+            Picker::Passwords => dialog
+                .add_filter(msg("safe.import"), &["csv", "json"])
+                .pick_file(),
             Picker::File => dialog.set_title(msg("picker.file")).pick_file(),
             Picker::Schedule | Picker::Folder => {
                 dialog.set_title(msg("picker.folder")).pick_folder()

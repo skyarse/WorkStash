@@ -394,7 +394,10 @@ fn show_credential_panel(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) 
     egui::ScrollArea::vertical()
         .id_salt("credentials")
         .max_height((ui.available_height() * 0.65).max(145.))
-        .show(ui, |ui| super::access::show(app, ui, ctx));
+        .show(ui, |ui| {
+            super::access::show(app, ui, ctx);
+            crate::vault::fields(app, ui)
+        });
     ui.separator();
     ui.label(tr(lang, "details.linked_workflows"));
     if app.linked_workflows.is_empty() {

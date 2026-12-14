@@ -16,6 +16,7 @@ use std::{
 #[serde(default)]
 pub struct Layout {
     pub tabs: Vec<i64>,
+    pub notified_day: i64,
     pub collapsed: HashSet<i64>,
     pub order: Vec<i64>,
     pub rows: Vec<i64>,
@@ -34,6 +35,7 @@ pub struct Settings {
     pub layouts: HashMap<PathBuf, Layout>,
     pub backups: HashMap<PathBuf, PathBuf>,
     pub auto_lock: u32,
+    pub notifications: bool,
 }
 #[derive(Default)]
 pub struct Desk {
@@ -152,6 +154,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
     let lang = app.lang();
     ui.collapsing(tr(lang, "desk.look"), |ui| {
         let s = &mut app.desk.settings;
+        ui.checkbox(&mut s.notifications, tr(lang, "desk.notifications"));
         let mut changed = ui
             .checkbox(&mut s.compact, tr(lang, "desk.compact"))
             .changed();
