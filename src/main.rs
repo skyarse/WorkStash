@@ -1,6 +1,8 @@
 mod app;
 mod appearance;
 mod catalog;
+mod collections;
+mod desk;
 mod desktop;
 mod i18n;
 mod import;
@@ -11,6 +13,7 @@ mod model;
 mod panel;
 mod prompt;
 mod remote;
+mod smart;
 mod table;
 mod ui;
 mod workspace;

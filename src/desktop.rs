@@ -16,6 +16,7 @@ pub enum Picker {
     Folder,
     Joplin,
     NotebookFolder,
+    Schedule,
     Library,
     ExportSkill(i64),
     BackupLibrary,
@@ -29,7 +30,9 @@ pub fn choose_async(picker: Picker, ctx: egui::Context) -> mpsc::Receiver<Option
         let dialog = rfd::FileDialog::new();
         let chosen = match picker {
             Picker::File => dialog.set_title(msg("picker.file")).pick_file(),
-            Picker::Folder => dialog.set_title(msg("picker.folder")).pick_folder(),
+            Picker::Schedule | Picker::Folder => {
+                dialog.set_title(msg("picker.folder")).pick_folder()
+            }
             Picker::Library => dialog.set_title(msg("picker.library")).pick_folder(),
             Picker::NotebookFolder => dialog.set_title(msg("import.folder")).pick_folder(),
             Picker::Joplin => dialog

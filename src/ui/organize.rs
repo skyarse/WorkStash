@@ -183,6 +183,7 @@ fn section_button(
     tint: Color32,
     selected: bool,
     inbox: bool,
+    count: usize,
 ) -> egui::Response {
     let symbol = if inbox {
         Some(Icon::Inbox)
@@ -199,6 +200,12 @@ fn section_button(
     };
     ui.add(
         button
+            .shortcut_text(if count == 0 {
+                String::new()
+            } else {
+                count.to_string()
+            })
+            .sense(egui::Sense::click_and_drag())
             .wrap()
             .min_size(egui::vec2(ui.available_width(), 31.))
             .selected(selected)
@@ -239,6 +246,8 @@ pub fn tree(app: &mut App, ui: &mut egui::Ui) {
     let mut visited = HashSet::new();
     let mut destination = None;
     let mut dragged = None;
+    let mut move_section = None;
+    let mut menu = None;
     let available = (ui.available_height() - 94.).max(40.);
     let height = if app.tags.is_empty() {
         available
@@ -304,6 +313,7 @@ pub fn tree(app: &mut App, ui: &mut egui::Ui) {
                             color(ui, style.map_or(0, |s| s.color)),
                             selected,
                             id == 1,
+                            app.desk.counts.get(&id).copied().unwrap_or_default(),
                         );
                         if r.clicked() {
                             destination = Some(scope);
@@ -319,11 +329,106 @@ pub fn tree(app: &mut App, ui: &mut egui::Ui) {
                         if let Some(ids) = r.dnd_release_payload::<Vec<i64>>() {
                             dragged = Some((id, ids));
                         }
+                        if id != 1 {
+                            r.dnd_set_drag_payload(id);
+                        }
+                        if let Some(source) = r.dnd_release_payload::<i64>() {
+                            move_section = Some((*source, if id == 1 { None } else { Some(id) }));
+                        }
+                        if id != 1 {
+                            r.context_menu(|ui| {
+                                for (key, n) in [
+                                    ("catalog.rename_section", 0),
+                                    ("desk.up", 1),
+                                    ("desk.down", 2),
+                                    ("desk.duplicate", 3),
+                                    ("nav.add_section", 4),
+                                ] {
+                                    if ui.button(tr(lang, key)).clicked() {
+                                        menu = Some((id, n, r.clone()));
+                                        ui.close_menu();
+                                    }
+                                }
+                            });
+                        }
                         r.on_hover_text(name);
                     });
                 });
             }
         });
+    if let Some((id, parent)) = move_section {
+        let mut style = app.workspace.sections.get(&id).cloned().unwrap_or_default();
+        style.parent = parent;
+        let name = leaf(&app.sections.iter().find(|(k, _)| *k == id).unwrap().1).to_owned();
+        let res = app
+            .library
+            .as_mut()
+            .unwrap()
+            .configure_section(Some(id), &name, &style)
+            .and_then(|_| app.reload());
+        app.workspace.expand(id);
+        app.report(res);
+    }
+    if let Some((id, action, anchor)) = menu {
+        let style = app.workspace.sections.get(&id).cloned().unwrap_or_default();
+        let name = leaf(&app.sections.iter().find(|(k, _)| *k == id).unwrap().1).to_owned();
+        match action {
+            0 | 4 => {
+                app.switch_scope(Scope::Section(id));
+                app.section_name = if action == 0 { name } else { String::new() };
+                app.workspace.edit = if action == 0 {
+                    style
+                } else {
+                    crate::workspace::Section {
+                        parent: Some(id),
+                        ..Default::default()
+                    }
+                };
+                app.panel = Some(crate::panel::OpenPanel::at(
+                    if action == 0 {
+                        crate::panel::Panel::RenameSection
+                    } else {
+                        crate::panel::Panel::Section
+                    },
+                    &anchor,
+                ));
+            }
+            3 => {
+                let r = app
+                    .library
+                    .as_mut()
+                    .unwrap()
+                    .configure_section(None, &format!("{name} (2)"), &style)
+                    .and_then(|_| app.reload());
+                app.report(r);
+            }
+            _ => {
+                let peers: Vec<_> = app
+                    .sections
+                    .iter()
+                    .filter(|(k, _)| {
+                        *k != 1
+                            && app.workspace.sections.get(k).and_then(|v| v.parent) == style.parent
+                    })
+                    .map(|p| p.0)
+                    .collect();
+                let index = peers.iter().position(|k| *k == id).unwrap();
+                let target = if action == 1 {
+                    index.saturating_sub(1)
+                } else {
+                    (index + 1).min(peers.len() - 1)
+                };
+                let a = app.sections.iter().position(|p| p.0 == id).unwrap();
+                let b = app
+                    .sections
+                    .iter()
+                    .position(|p| p.0 == peers[target])
+                    .unwrap();
+                app.sections.swap(a, b);
+                app.desk.layout.order = app.sections.iter().map(|p| p.0).collect();
+            }
+        }
+    }
     if let Some(s) = destination {
         app.switch_scope(s);
     }
@@ -386,6 +491,7 @@ pub fn tabs(app: &mut App, ui: &mut egui::Ui) {
     }
     let mut switch = None;
     let mut close = None;
+    let mut reorder = None;
     egui::ScrollArea::horizontal()
         .id_salt("tabs")
         .show(ui, |ui| {
@@ -397,10 +503,15 @@ pub fn tabs(app: &mut App, ui: &mut egui::Ui) {
                             .add_sized(
                                 [122., 28.],
                                 egui::Button::new(title)
+                                    .sense(egui::Sense::click_and_drag())
                                     .selected(app.selected == Some(id))
                                     .truncate(),
                             )
                             .on_hover_text(title);
+                        r.dnd_set_drag_payload((id,));
+                        if let Some(source) = r.dnd_release_payload::<(i64,)>() {
+                            reorder = Some((source.0, id));
+                        }
                         if r.clicked() {
                             switch = Some(id);
                         }
@@ -411,6 +522,15 @@ pub fn tabs(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
         });
+    if let Some((a, b)) = reorder {
+        let tabs = &mut app.workspace.tabs;
+        if let (Some(i), Some(j)) = (
+            tabs.iter().position(|v| *v == a),
+            tabs.iter().position(|v| *v == b),
+        ) {
+            tabs.swap(i, j);
+        }
+    }
     if let Some(id) = close {
         if !app.flush_draft_now() {
             return;

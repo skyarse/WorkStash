@@ -25,6 +25,37 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     .to_owned();
 
+    if let Some(id) = app.scope.section() {
+        let mut path = Vec::new();
+        let mut cur = app.workspace.sections.get(&id).and_then(|s| s.parent);
+        while let Some(p) = cur {
+            if path.contains(&p) {
+                break;
+            }
+            path.push(p);
+            cur = app.workspace.sections.get(&p).and_then(|s| s.parent);
+        }
+        let mut jump = None;
+        ui.horizontal_wrapped(|ui| {
+            for p in path.iter().rev() {
+                if let Some((_, name)) = app.sections.iter().find(|(k, _)| k == p) {
+                    if ui.link(crate::workspace::leaf(name)).clicked() {
+                        jump = Some(*p);
+                    }
+                    ui.weak("›");
+                }
+            }
+        });
+        if let Some(p) = jump {
+            app.switch_scope(Scope::Section(p));
+            return;
+        }
+    }
+    let title = if app.scope.section().is_some() {
+        crate::workspace::leaf(&title).to_owned()
+    } else {
+        title
+    };
     ui.horizontal(|ui| {
         let width = (ui.available_width() - 120.).max(40.);
         let heading = if width < 220. {
@@ -208,6 +239,34 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         );
     }
 
+    if let Some(parent) = app.scope.section().filter(|_| app.query.is_empty()) {
+        let mut jump = None;
+        egui::ScrollArea::vertical()
+            .id_salt("children")
+            .max_height(90.)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for (id, name) in &app.sections {
+                        if app.workspace.sections.get(id).and_then(|s| s.parent) == Some(parent)
+                            && ui
+                                .small_button(format!(
+                                    "{}  {}",
+                                    crate::workspace::leaf(name),
+                                    app.desk.counts.get(id).unwrap_or(&0)
+                                ))
+                                .clicked()
+                        {
+                            jump = Some(*id);
+                        }
+                    }
+                });
+            });
+        if let Some(id) = jump {
+            app.workspace.expand(id);
+            app.switch_scope(Scope::Section(id));
+            return;
+        }
+    }
     if count == 0 {
         let message = if !app.query.trim().is_empty() || app.tag_filter.is_some() {
             tr(lang, "catalog.empty_search")
@@ -228,6 +287,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let mut select_id = None;
     let mut favorite_idx = None;
     let mut pin = None;
+    let mut reorder = None;
+    let mut duplicate = None;
     let mut tab = None;
     let mut copy_body_id = None;
     let mut delete_one: Option<(i64, egui::Response)> = None;
@@ -292,6 +353,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 vec![entry_id]
                             });
                         }
+                        if let Some(ids) = row_resp.dnd_release_payload::<Vec<i64>>() {
+                            reorder = Some((ids, entry_id));
+                        }
                         if row_resp.middle_clicked() {
                             tab = Some(entry_id);
                         }
@@ -306,6 +370,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                         let row_for_menu = row_resp.clone();
                         row_resp.on_hover_text(&entry_title).context_menu(|ui| {
+                            if matches!(
+                                entry_kind,
+                                crate::model::EntryKind::Note
+                                    | crate::model::EntryKind::Prompt
+                                    | crate::model::EntryKind::Snippet
+                                    | crate::model::EntryKind::Bookmark
+                            ) && ui.button(tr(lang, "desk.duplicate")).clicked()
+                            {
+                                duplicate = Some(entry_id);
+                                ui.close_menu();
+                            }
                             if ui.button(tr(lang, "org.tab")).clicked() {
                                 tab = Some(entry_id);
                                 ui.close_menu();
@@ -338,6 +413,36 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         });
 
+    if let Some(id) = duplicate {
+        let r = (|| -> anyhow::Result<()> {
+            let lib = app.library.as_mut().unwrap();
+            let new = lib.duplicate_text(id)?;
+            app.reload()?;
+            app.select_entry(new, false);
+            Ok(())
+        })();
+        app.report(r);
+    }
+    if let Some((ids, target)) =
+        reorder.filter(|(ids, t)| !ids.contains(t) && app.scope != Scope::Recent)
+    {
+        let rows = &mut app.desk.layout.rows;
+        let mut next = Vec::new();
+        for &idx in &app.catalog_view.rows {
+            let id = app.entries[idx].id;
+            if id == target {
+                next.extend(ids.iter().copied());
+            }
+            if !ids.contains(&id) {
+                next.push(id);
+            }
+        }
+        let visible: std::collections::HashSet<_> = next.iter().copied().collect();
+        next.extend(rows.iter().filter(|id| !visible.contains(id)));
+        *rows = next;
+        app.sort = Sort::Manual;
+        app.catalog_view.invalidate();
+    }
     if let Some(id) = tab {
         super::organize::open_tab(app, id);
     }

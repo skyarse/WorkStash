@@ -195,6 +195,8 @@ pub struct App {
     pub access: ui::access::AccessState,
     pub workspace: crate::workspace::Workspace,
     sidebar_width: f32,
+    pub desk: crate::desk::Desk,
+    pub manager: crate::collections::Manager,
     pub sections: Vec<(i64, String)>,
     pub tags: Vec<(String, usize)>,
     pub n8n_profiles: Vec<N8nProfile>,
@@ -254,6 +256,8 @@ impl Default for App {
             access: Default::default(),
             workspace: Default::default(),
             sidebar_width: 252.,
+            desk: Default::default(),
+            manager: Default::default(),
             sections: Vec::new(),
             tags: Vec::new(),
             n8n_profiles: Vec::new(),
@@ -301,6 +305,7 @@ impl App {
             lang_pref: LangPreference::load_default(),
             ..Self::default()
         };
+        app.desk.start();
         i18n::set_message_language(app.lang());
         if let Some(width) = config_file()
             .and_then(|p| fs::read_to_string(p.with_file_name("sidebar-width")).ok())
@@ -316,6 +321,10 @@ impl App {
                     app.status = format!("{e:#}");
                 }
             }
+        }
+        if app.library.is_none() && config_file().is_some_and(|p| !p.exists()) {
+            let result = crate::collections::default_dir().and_then(|p| app.apply_library_path(p));
+            app.report(result);
         }
         app
     }
@@ -334,7 +343,38 @@ impl App {
         if let Some(old_lib) = self.library.as_ref() {
             joplin::cleanup_html_previews(&old_lib.root);
         }
+        self.desk
+            .save(self.library.as_ref().map(|l| &l.root), &self.workspace);
+        self.desk.layout = self
+            .desk
+            .settings
+            .layouts
+            .remove(&lib.root)
+            .unwrap_or_default();
+        self.desk.home = self.desk.live;
+        self.desk
+            .settings
+            .names
+            .entry(lib.root.clone())
+            .or_insert_with(|| {
+                lib.root
+                    .parent()
+                    .and_then(|p| p.file_name())
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into()
+            });
+        workspace.tabs = self
+            .desk
+            .layout
+            .tabs
+            .iter()
+            .copied()
+            .filter(|id| entries.iter().any(|e| e.id == *id))
+            .collect();
+        workspace.collapsed = self.desk.layout.collapsed.clone();
         self.pending_cleanup = !lib.pending_deletions()?.is_empty();
+        self.manager = Default::default();
         self.library = Some(lib);
         self.entries = entries;
         self.trash = trash;
@@ -374,6 +414,7 @@ impl App {
         self.secret = Zeroizing::new(String::new());
         self.query.clear();
         self.status.clear();
+        self.refresh_desk();
         Ok(())
     }
 
@@ -389,8 +430,14 @@ impl App {
         self.picker_job = Some(PickerJob { kind: picker, rx });
     }
 
-    fn apply_library_path(&mut self, path: PathBuf) -> Result<()> {
-        ensure!(self.import_job.is_none(), msg("error.wait_import"));
+    pub fn apply_library_path(&mut self, path: PathBuf) -> Result<()> {
+        ensure!(
+            self.import_job.is_none()
+                && self.export_job.is_none()
+                && self.secret_jobs.is_empty()
+                && !self.server_busy(),
+            msg("error.wait_import")
+        );
         let path = if path.file_name().is_some_and(|s| s == "WorkStash.library")
             && path.join("catalog.sqlite3").is_file()
         {
@@ -434,6 +481,7 @@ impl App {
         self.tags = lib.all_tags()?;
         self.n8n_profiles = lib.n8n_profiles()?;
         self.imported_sources = lib.imported_sources()?;
+        self.refresh_desk();
         if let Some(active_tag) = &self.tag_filter {
             if !self
                 .tags
@@ -487,6 +535,7 @@ impl App {
         if !self.flush_draft_now() {
             return;
         }
+        self.desk.home = false;
         self.scope = scope;
         self.palette = None;
         self.selected = None;
@@ -522,6 +571,8 @@ impl App {
             self.nav_history.clear();
         }
         self.draft = None;
+        self.desk.home = false;
+        self.desk.hide_right = false;
         self.selected = Some(id);
         self.access = Default::default();
         self.secret = Zeroizing::new(String::new());
@@ -542,6 +593,7 @@ impl App {
                 });
             }
         }
+        self.desk.home = false;
         self.scope = scope;
         self.kind_filter = kind_filter;
         self.tag_filter = None;
@@ -549,6 +601,8 @@ impl App {
         self.selecting = false;
         self.marked.clear();
         self.draft = None;
+        self.desk.home = false;
+        self.desk.hide_right = false;
         self.selected = Some(id);
         self.access = Default::default();
         self.secret = Zeroizing::new(String::new());
@@ -651,6 +705,7 @@ impl App {
         if let (Some(lib), Some(index)) = (&self.library, self.entry_index(id)) {
             match lib.record_use(id) {
                 Ok(order) => {
+                    *self.desk.layout.use_count.entry(id).or_default() += 1;
                     self.entries[index].last_used = order;
                     self.catalog_view.invalidate();
                 }
@@ -723,6 +778,8 @@ impl App {
             Some(e.summary.id) == draft.id && e.joplin.as_ref().is_some_and(|j| j.is_html)
         });
         self.editor.start(html);
+        self.desk.home = false;
+        self.desk.hide_right = false;
         self.draft = Some(draft);
         self.panel = None;
     }
@@ -778,7 +835,7 @@ impl App {
             if trimmed.is_empty() {
                 self.search_hits = None;
             } else if let Some(lib) = self.library.as_ref() {
-                match lib.search_ids(trimmed) {
+                match crate::smart::search(lib, &self.entries, &self.sections, trimmed) {
                     Ok(hits) => self.search_hits = Some(hits),
                     Err(err) => {
                         self.status = msg_fmt("error.search", &[("error", &format!("{err:#}"))]);
@@ -798,7 +855,21 @@ impl App {
         ) {
             return;
         }
-        if self.scope != Scope::Recent && !self.workspace.pinned.is_empty() {
+        if self.sort == Sort::Manual && self.scope != Scope::Recent {
+            let rank: std::collections::HashMap<_, _> = self
+                .desk
+                .layout
+                .rows
+                .iter()
+                .enumerate()
+                .map(|(i, id)| (*id, i))
+                .collect();
+            self.catalog_view.rows.sort_by_key(|i| {
+                rank.get(&self.entries[*i].id)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+            });
+        } else if self.scope != Scope::Recent && !self.workspace.pinned.is_empty() {
             self.catalog_view
                 .rows
                 .sort_by_key(|&i| !self.workspace.pinned.contains(&self.entries[i].id));
@@ -1086,6 +1157,24 @@ impl App {
                 let kind = job.kind.clone();
                 self.picker_job = None;
                 let res = match kind {
+                    Picker::Schedule => {
+                        if let Some(lib) = &self.library {
+                            if path.starts_with(&lib.root) {
+                                Err(anyhow::anyhow!(msg("error.backup_location")))
+                            } else {
+                                let folder =
+                                    path.join(format!("WorkStash-{:016x}", rand::random::<u64>()));
+                                fs::create_dir(&folder)
+                                    .map(|()| {
+                                        self.desk.settings.backups.insert(lib.root.clone(), folder);
+                                        self.manager.checked = None;
+                                    })
+                                    .map_err(Into::into)
+                            }
+                        } else {
+                            Ok(())
+                        }
+                    }
                     Picker::Library => self.apply_library_path(path),
                     Picker::File | Picker::Folder => self.import(vec![path], ctx),
                     Picker::Joplin | Picker::NotebookFolder => {
@@ -1291,7 +1380,7 @@ impl App {
         Ok(())
     }
 
-    fn start_backup_library(&mut self, dest: PathBuf, ctx: &egui::Context) -> Result<()> {
+    pub fn start_backup_library(&mut self, dest: PathBuf, ctx: &egui::Context) -> Result<()> {
         ensure!(self.export_job.is_none(), msg("error.busy"));
         let lib = self.library.as_ref().context(msg("error.open_library"))?;
         let parent = lib
@@ -1549,8 +1638,9 @@ impl App {
         }
     }
 
-    fn can_close(&mut self) -> bool {
-        if self.import_job.is_some()
+    pub fn can_close(&mut self) -> bool {
+        if self.manager.transfer.is_some()
+            || self.import_job.is_some()
             || self.export_job.is_some()
             || self.server_busy()
             || !self.secret_jobs.is_empty()
@@ -1564,6 +1654,13 @@ impl App {
     pub fn show(&mut self, ctx: &egui::Context) {
         if let Some(appearance) = &mut self.appearance {
             appearance.apply(ctx);
+        }
+        self.desk.appearance(ctx);
+        if self.manage(ctx) {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            return;
         }
         if self.panel.is_some_and(|p| p.should_close(ctx)) {
             self.panel = None;
@@ -1594,7 +1691,8 @@ impl App {
         }
 
         let lang = self.lang();
-        if self.import_job.is_some()
+        if self.manager.transfer.is_some()
+            || self.import_job.is_some()
             || self.export_job.is_some()
             || self.bulk_refresh_job.is_some()
             || !self.secret_jobs.is_empty()
@@ -1720,6 +1818,13 @@ impl App {
             return;
         }
         let wide = ctx.screen_rect().width() >= 920.;
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F1)) {
+            self.desk.hide_left = !self.desk.hide_left;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F2)) {
+            self.desk.hide_right = !self.desk.hide_right;
+        }
+
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::K)) {
             if self.palette.is_some() {
                 self.palette = None;
@@ -1735,6 +1840,7 @@ impl App {
             if self.scope == Scope::Trash {
                 self.switch_scope(Scope::All);
             }
+            self.desk.home = false;
             self.focus_search = true;
             if !wide {
                 self.clear_selection();
@@ -1776,19 +1882,23 @@ impl App {
         let panel_fill = ctx.style().visuals.panel_fill;
         let reserve = if wide { 640. } else { 420. };
         let maximum = (ctx.available_rect().width() - reserve).clamp(200., 460.);
-        let sections = egui::SidePanel::left("sections")
-            .resizable(true)
-            .default_width(self.sidebar_width)
-            .width_range(200.0..=maximum)
-            .frame(
-                egui::Frame::new()
-                    .fill(sidebar_fill)
-                    .inner_margin(egui::Margin::symmetric(13, 16)),
-            )
-            .show(ctx, |ui| ui::sidebar::show(self, ui, ctx));
-        self.sidebar_width = sections.response.rect.width();
+        let sections = (!self.desk.hide_left).then(|| {
+            egui::SidePanel::left("sections")
+                .resizable(true)
+                .default_width(self.sidebar_width)
+                .width_range(200.0..=maximum)
+                .frame(
+                    egui::Frame::new()
+                        .fill(sidebar_fill)
+                        .inner_margin(egui::Margin::symmetric(13, 16)),
+                )
+                .show(ctx, |ui| ui::sidebar::show(self, ui, ctx))
+        });
+        if let Some(s) = &sections {
+            self.sidebar_width = s.response.rect.width();
+        }
 
-        if wide {
+        if wide && !self.desk.hide_right && !self.desk.home {
             let remaining = ctx.available_rect().width();
             let max_width = (remaining * 0.6).min(remaining - 320.).max(310.);
             egui::SidePanel::right("details")
@@ -1809,7 +1919,12 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(18, 16)),
             )
             .show(ctx, |ui| {
-                if !wide
+                if self.desk.hide_left && ui.button(i18n::tr(lang, "desk.left")).clicked() {
+                    self.desk.hide_left = false;
+                }
+                if self.desk.home && self.palette.is_none() {
+                    crate::desk::home(self, ui);
+                } else if !wide
                     && self.palette.is_none()
                     && (self.selected.is_some() || self.draft.is_some())
                 {
@@ -1822,18 +1937,20 @@ impl App {
                 }
             });
 
-        let edge = sections.response.rect.right_center();
-        let grip = egui::Rect::from_center_size(edge, egui::vec2(4., 38.));
-        let grip_color = if ctx
-            .pointer_hover_pos()
-            .is_some_and(|p| (p.x - edge.x).abs() <= 5.)
-        {
-            ctx.style().visuals.selection.stroke.color
-        } else {
-            ctx.style().visuals.weak_text_color().gamma_multiply(0.6)
-        };
-        ctx.layer_painter(egui::LayerId::background())
-            .rect_filled(grip, 2., grip_color);
+        if let Some(sections) = sections {
+            let edge = sections.response.rect.right_center();
+            let grip = egui::Rect::from_center_size(edge, egui::vec2(4., 38.));
+            let grip_color = if ctx
+                .pointer_hover_pos()
+                .is_some_and(|p| (p.x - edge.x).abs() <= 5.)
+            {
+                ctx.style().visuals.selection.stroke.color
+            } else {
+                ctx.style().visuals.weak_text_color().gamma_multiply(0.6)
+            };
+            ctx.layer_painter(egui::LayerId::background())
+                .rect_filled(grip, 2., grip_color);
+        }
         ui::popups::show(self, ctx);
     }
 }
@@ -1876,6 +1993,8 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_draft_now();
+        self.desk
+            .save(self.library.as_ref().map(|l| &l.root), &self.workspace);
         if let Some(path) = config_file() {
             let _ = write_atomic(
                 &path.with_file_name("sidebar-width"),

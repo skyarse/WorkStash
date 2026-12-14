@@ -40,16 +40,24 @@ pub enum Sort {
     Newest,
     Oldest,
     Title,
+    Manual,
 }
 
 impl Sort {
-    pub const OPTIONS: [Self; 4] = [Self::Updated, Self::Newest, Self::Oldest, Self::Title];
+    pub const OPTIONS: [Self; 5] = [
+        Self::Updated,
+        Self::Newest,
+        Self::Oldest,
+        Self::Title,
+        Self::Manual,
+    ];
 
     pub fn label_for(self, lang: Lang) -> &'static str {
         let key = match self {
             Self::Updated => "sort.updated",
             Self::Newest => "sort.newest",
             Self::Oldest => "sort.oldest",
+            Self::Manual => "desk.manual",
             Self::Title => "sort.title",
         };
         tr(lang, key)
@@ -66,6 +74,7 @@ pub struct Catalog {
     valid: bool,
     pub kinds: Vec<EntryKind>,
     pub rows: Vec<usize>,
+    pub descendants: std::collections::HashMap<i64, HashSet<i64>>,
 }
 
 impl Catalog {
@@ -104,7 +113,11 @@ impl Catalog {
             let kinds: BTreeSet<EntryKind> = entries
                 .iter()
                 .filter(|entry| {
-                    scope.includes(entry)
+                    (scope.includes(entry)
+                        || scope
+                            .section()
+                            .and_then(|id| self.descendants.get(&id))
+                            .is_some_and(|s| s.contains(&entry.section)))
                         && tag_filter
                             .is_none_or(|t| entry.tags.iter().any(|et| et.eq_ignore_ascii_case(t)))
                 })
@@ -122,7 +135,11 @@ impl Catalog {
                 .iter()
                 .enumerate()
                 .filter(|(_, entry)| {
-                    scope.includes(entry)
+                    (scope.includes(entry)
+                        || scope
+                            .section()
+                            .and_then(|id| self.descendants.get(&id))
+                            .is_some_and(|s| s.contains(&entry.section)))
                         && tag_filter
                             .is_none_or(|t| entry.tags.iter().any(|et| et.eq_ignore_ascii_case(t)))
                         && kind.is_none_or(|k| k == entry.kind)
@@ -136,6 +153,7 @@ impl Catalog {
                 .sort_by_key(|&i| std::cmp::Reverse(entries[i].last_used));
         } else {
             match sort {
+                Sort::Manual => {}
                 Sort::Updated => self.rows.sort_by(|&a, &b| {
                     entries[b]
                         .updated_at

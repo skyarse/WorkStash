@@ -962,6 +962,45 @@ impl Library {
         })
     }
 
+    pub fn duplicate_text(&mut self, id: i64) -> Result<i64> {
+        let detail = self.entry_detail(id)?.context(msg("error.entry"))?;
+        let e = detail.summary;
+        ensure!(
+            matches!(
+                e.kind,
+                EntryKind::Note | EntryKind::Prompt | EntryKind::Snippet | EntryKind::Bookmark
+            ),
+            msg("error.entry")
+        );
+        let tx = self.db.transaction()?;
+        let title = format!("{} (2)", e.title);
+        let mut body = detail.body;
+        tx.execute("INSERT INTO entries(section,kind,title,body,fields,created_at,updated_at) VALUES(?1,?2,?3,'',?4,?5,?5)",params![e.section,e.kind.as_db_str(),title,serde_json::to_string(&detail.fields)?,unix_now()])?;
+        let new = tx.last_insert_rowid();
+        let keys = tx
+            .prepare("SELECT key FROM note_images WHERE entry=?")?
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for key in keys {
+            let target = format!("workstash-image:{key}");
+            if body.contains(&target) {
+                let replacement:String=tx.query_row("INSERT INTO note_images(entry,data) SELECT ?,data FROM note_images WHERE key=? RETURNING key",params![new,key],|r|r.get(0))?;
+                body = body.replace(&target, &format!("workstash-image:{replacement}"));
+            }
+        }
+        tx.execute("UPDATE entries SET body=? WHERE id=?", params![body, new])?;
+        replace_entry_tags_tx(&tx, new, &e.tags)?;
+        upsert_fts_row(
+            &tx,
+            new,
+            &title,
+            &format!("{body}\n{}\n{}", detail.fields.url, detail.fields.language),
+            &e.tags,
+        )?;
+        tx.commit()?;
+        Ok(new)
+    }
+
     pub fn save_entry(&mut self, draft: &Draft) -> Result<i64> {
         let (id, section, kind) = (draft.id, draft.section, draft.kind);
         let title = draft.title.trim();

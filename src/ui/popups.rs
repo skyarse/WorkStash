@@ -26,7 +26,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 EntryKind::Bookmark,
                 EntryKind::Snippet,
             ] {
-                if ui.button(kind.label(lang)).clicked() {
+                if app.desk.enabled(crate::desk::kind_key(kind))
+                    && ui.button(kind.label(lang)).clicked()
+                {
                     app.new_draft(kind);
                 }
             }
@@ -49,7 +51,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     app.start_picker(picker, ctx);
                 }
             }
-            if ui.button(tr(lang, "popup.import_n8n")).clicked() {
+            if app.desk.enabled("kind.workflow")
+                && ui.button(tr(lang, "popup.import_n8n")).clicked()
+            {
                 app.server.get_or_insert_with(Default::default);
                 if let Some(panel) = app.panel.as_mut() {
                     panel.kind = Panel::Server;
@@ -61,6 +65,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 super::organize::template(app, ui);
                 ui.separator();
             }
+            crate::collections::panel(app, ui);
+            crate::desk::settings(app, ui);
             if let Some(a) = &mut app.appearance {
                 let r = a.settings(ui, lang);
                 app.report(r);

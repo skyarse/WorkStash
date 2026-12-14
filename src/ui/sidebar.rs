@@ -8,6 +8,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     ui.add_space(9.);
     ui.spacing_mut().item_spacing.y = 4.;
     ui.spacing_mut().icon_spacing = 9.;
+    if ui
+        .add(
+            egui::Button::new(tr(lang, "desk.home"))
+                .min_size(egui::vec2(ui.available_width(), 30.))
+                .selected(app.desk.home),
+        )
+        .clicked()
+        && app.flush_draft_now()
+    {
+        app.switch_scope(Scope::All);
+        app.desk.home = true;
+    }
     for (scope, key, icon) in [
         (Scope::All, "nav.all", Icon::Grid),
         (Scope::Favorites, "nav.favorites", Icon::Star),
@@ -20,7 +32,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         )
         .min_size(egui::vec2(ui.available_width(), 32.))
         .corner_radius(7)
-        .selected(app.scope == scope && app.tag_filter.is_none());
+        .selected(!app.desk.home && app.scope == scope && app.tag_filter.is_none());
         if ui.add(button).clicked() {
             app.switch_scope(scope);
         }

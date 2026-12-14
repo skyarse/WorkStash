@@ -73,14 +73,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             None
         } else {
             app.library.as_ref().map(|lib| {
-                lib.search_ids(&query).unwrap_or_else(|err| {
-                    app.status = crate::i18n::tr_fmt(
-                        lang,
-                        "error.search",
-                        &[("error", &format!("{err:#}"))],
-                    );
-                    Default::default()
-                })
+                crate::smart::search(lib, &app.entries, &app.sections, &query).unwrap_or_else(
+                    |err| {
+                        app.status = crate::i18n::tr_fmt(
+                            lang,
+                            "error.search",
+                            &[("error", &format!("{err:#}"))],
+                        );
+                        Default::default()
+                    },
+                )
             })
         };
         let results: Vec<usize> = app
