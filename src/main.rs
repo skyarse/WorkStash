@@ -5,6 +5,7 @@ mod collections;
 mod desk;
 mod desktop;
 mod equipment;
+mod flow;
 mod i18n;
 mod import;
 mod joplin;

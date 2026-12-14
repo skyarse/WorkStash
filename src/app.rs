@@ -210,6 +210,7 @@ pub struct App {
     pub linked_workflows: Vec<(i64, i64, String)>,
     pub nav_history: Vec<NavEntry>,
     pub raw_text_view: bool,
+    pub flow: Option<crate::flow::Flow>,
     pub skill: Option<crate::skills::Skill>,
     pub equipment: crate::equipment::Status,
     pub changes: Option<Vec<String>>,
@@ -275,6 +276,7 @@ impl Default for App {
             linked_workflows: Vec::new(),
             nav_history: Vec::new(),
             raw_text_view: false,
+            flow: None,
             skill: None,
             equipment: Default::default(),
             changes: None,
@@ -383,6 +385,7 @@ impl App {
             .collect();
         workspace.collapsed = self.desk.layout.collapsed.clone();
         self.pending_cleanup = !lib.pending_deletions()?.is_empty();
+        self.flow = None;
         self.skill = None;
         self.changes = None;
         self.vault = crate::vault::Vault::load(&lib)?;
@@ -933,7 +936,8 @@ impl App {
     }
 
     pub fn server_busy(&self) -> bool {
-        self.server.as_ref().is_some_and(|s| s.job.is_some())
+        self.flow.as_ref().is_some_and(|f| f.busy())
+            || self.server.as_ref().is_some_and(|s| s.job.is_some())
             || self.bulk_refresh_job.is_some()
             || self.secret_jobs.iter().any(|task| {
                 matches!(
@@ -1517,6 +1521,9 @@ impl App {
             self.report(r);
         }
         if finished {
+            if self.desk.settings.notifications && job.updated > 0 {
+                desktop::notify(msg("flow.synced"));
+            }
             let mut summary = msg_fmt(
                 "status.bulk_result",
                 &[
@@ -1635,6 +1642,9 @@ impl App {
                 );
                 match res {
                     Ok((_, diff)) => {
+                        if self.desk.settings.notifications && diff.is_some() {
+                            desktop::notify(msg("flow.synced"));
+                        }
                         let r = self.reload();
                         if r.is_ok() {
                             self.status = match diff {
@@ -1717,6 +1727,7 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.can_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        crate::flow::window(self, ctx);
         crate::skills::window(self, ctx);
         crate::notebook::changes(self, ctx);
         self.poll_draft_autosave(ctx);

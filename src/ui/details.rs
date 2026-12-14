@@ -88,6 +88,26 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     if show_credential_panel(app, ui, ctx) {
         return;
     }
+    if let Some(d) = app
+        .selected_detail
+        .as_ref()
+        .filter(|d| d.summary.kind == EntryKind::Workflow)
+    {
+        if let Some(asset) = d.summary.asset.as_deref() {
+            if ui
+                .add_enabled(
+                    app.flow.is_none(),
+                    egui::Button::new(tr(lang, "flow.title")),
+                )
+                .clicked()
+            {
+                match crate::flow::Flow::load(app.library.as_ref().unwrap(), asset) {
+                    Ok(flow) => app.flow = Some(flow),
+                    Err(e) => app.status = e.to_string(),
+                }
+            }
+        }
+    }
     if show_workflow_credentials(app, ui) {
         return;
     }

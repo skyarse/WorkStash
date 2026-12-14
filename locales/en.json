@@ -592,5 +592,14 @@
   "skill.apply": "Save in library",
   "skill.cancel": "Close without saving",
   "skill.edit_file": "Edit SKILL.md or check GitHub",
-  "skill.unfinished": "Save or close SKILL.md first."
+  "skill.unfinished": "Save or close SKILL.md first.",
+  "flow.title": "n8n graph and parameters",
+  "flow.limit": "The graph supports 1 to 1500 nodes and up to 10,000 connections.",
+  "flow.find": "Find node or parameter",
+  "flow.dep": "Dependencies and credentials",
+  "flow.send": "Create a copy on an n8n server",
+  "flow.warn": "Nodes including embedded secrets and credential references, plus connections, will be sent over HTTPS. Settings will reset. Review the destination and parameters.",
+  "flow.confirm": "I checked the destination and copy contents",
+  "flow.done": "Copy created. Check credentials in n8n before running.",
+  "flow.synced": "n8n snapshots updated"
 }

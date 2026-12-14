@@ -72,7 +72,33 @@ pub fn normalize_base_url(base: &str) -> Result<String> {
     Ok(url.to_string().trim_end_matches('/').to_owned())
 }
 
+fn copy_payload(data: &Value) -> Result<Value> {
+    ensure!(
+        data["nodes"].is_array() && data["connections"].is_object(),
+        msg("error.n8n_response")
+    );
+    let name = data["name"].as_str().unwrap_or("Workflow");
+    Ok(
+        json!({"name":format!("{name} (WorkStash)"),"nodes":data["nodes"],"connections":data["connections"],"settings":{}}),
+    )
+}
 impl Remote {
+    pub fn create_copy(&self, data: &Value) -> Result<()> {
+        let url = self.endpoint(&["workflows"])?;
+        let r = self
+            .agent
+            .post(url.as_str())
+            .set("X-N8N-API-KEY", &self.key)
+            .send_json(copy_payload(data)?)
+            .map_err(|e| match e {
+                ureq::Error::Status(code, _) => {
+                    anyhow!(msg_fmt("error.n8n_http", &[("code", &code.to_string())]))
+                }
+                _ => anyhow!(msg("error.n8n_connection")),
+            })?;
+        ensure!((200..300).contains(&r.status()), msg("error.redirect"));
+        Ok(())
+    }
     pub fn new(base: &str, key: &str) -> Result<Self> {
         let normalized = normalize_base_url(base)?;
         let mut root = Url::parse(&normalized)?;
@@ -404,6 +430,15 @@ fn percent_decode(input: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn workflow_copy_omits_identity_activation_and_execution_history() {
+        let data = serde_json::json!({"id":"7","nodes":[],"connections":{},"active":true,"pinData":{},"settings":{"errorWorkflow":"9"}});
+        let copy = super::copy_payload(&data).unwrap();
+        assert_eq!(
+            copy,
+            serde_json::json!({"name":"Workflow (WorkStash)","nodes":[],"connections":{},"settings":{}})
+        );
+    }
     use super::*;
     use std::{
         io::{BufRead, BufReader, Write},
