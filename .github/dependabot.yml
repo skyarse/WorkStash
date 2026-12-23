@@ -10,6 +10,9 @@ updates:
       timezone: UTC
     groups:
       actions:
+        update-types:
+          - minor
+          - patch
         patterns:
           - "*"
   - package-ecosystem: cargo
@@ -22,5 +25,8 @@ updates:
       timezone: UTC
     groups:
       cargo:
+        update-types:
+          - minor
+          - patch
         patterns:
           - "*"
