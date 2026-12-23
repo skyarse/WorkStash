@@ -115,18 +115,24 @@ fn prefs_path() -> Result<PathBuf> {
 pub(crate) fn is_valid_flatpak_id(id: &str) -> bool {
     !id.is_empty()
         && id.contains('.')
-        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
 pub(crate) fn flatpak_app_id() -> Option<String> {
     if !Path::new("/.flatpak-info").is_file() {
         return None;
     }
-    std::env::var("FLATPAK_ID").ok().filter(|id| is_valid_flatpak_id(id))
+    std::env::var("FLATPAK_ID")
+        .ok()
+        .filter(|id| is_valid_flatpak_id(id))
 }
 
 fn home_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
 }
 
 pub(crate) fn host_xdg_config_home() -> Option<PathBuf> {
@@ -144,7 +150,9 @@ pub(crate) fn host_xdg_data_home() -> Option<PathBuf> {
             return Some(home.join(".local/share"));
         }
     }
-    crate::collections::default_dir().ok().and_then(|dir| dir.parent().map(Path::to_path_buf))
+    crate::collections::default_dir()
+        .ok()
+        .and_then(|dir| dir.parent().map(Path::to_path_buf))
 }
 
 fn startup_path() -> Result<PathBuf> {

@@ -109,8 +109,8 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
             for (install, key) in [(true, "kde.add"), (false, "kde.remove")] {
                 if ui.button(tr(lang, key)).clicked() {
                     let r = (|| -> Result<()> {
-                        let root = crate::launcher::host_xdg_data_home()
-                            .context(msg("error.config"))?;
+                        let root =
+                            crate::launcher::host_xdg_data_home().context(msg("error.config"))?;
                         if let Some(app_id) = crate::launcher::flatpak_app_id() {
                             return configure_flatpak(&root, &app_id, install);
                         }
