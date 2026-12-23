@@ -112,13 +112,52 @@ fn prefs_path() -> Result<PathBuf> {
         .with_file_name("desktop.json"))
 }
 
+pub(crate) fn is_valid_flatpak_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.contains('.')
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+pub(crate) fn flatpak_app_id() -> Option<String> {
+    if !Path::new("/.flatpak-info").is_file() {
+        return None;
+    }
+    std::env::var("FLATPAK_ID").ok().filter(|id| is_valid_flatpak_id(id))
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute())
+}
+
+pub(crate) fn host_xdg_config_home() -> Option<PathBuf> {
+    if flatpak_app_id().is_some() {
+        if let Some(home) = home_dir() {
+            return Some(home.join(".config"));
+        }
+    }
+    config_file().and_then(|file| file.parent().and_then(Path::parent).map(Path::to_path_buf))
+}
+
+pub(crate) fn host_xdg_data_home() -> Option<PathBuf> {
+    if flatpak_app_id().is_some() {
+        if let Some(home) = home_dir() {
+            return Some(home.join(".local/share"));
+        }
+    }
+    crate::collections::default_dir().ok().and_then(|dir| dir.parent().map(Path::to_path_buf))
+}
+
 fn startup_path() -> Result<PathBuf> {
-    let file = config_file().context(msg("error.config"))?;
-    Ok(file
-        .parent()
-        .and_then(Path::parent)
+    Ok(host_xdg_config_home()
         .context(msg("error.config"))?
         .join("autostart/io.github.skyarse.WorkStash.desktop"))
+}
+
+pub(crate) fn flatpak_desktop_entry(app_id: &str) -> Result<String> {
+    ensure!(is_valid_flatpak_id(app_id), msg("error.path_encoding"));
+    Ok(format!(
+        "[Desktop Entry]\nType=Application\nName=WorkStash\nIcon={app_id}\nExec=flatpak run {app_id}\nTerminal=false\nX-WorkStash-Autostart=true\n"
+    ))
 }
 
 pub fn desktop_entry(path: &Path) -> Result<String> {
@@ -148,12 +187,17 @@ fn set_autostart(enabled: bool) -> Result<()> {
     let path = startup_path()?;
     if enabled {
         ensure!(!path.try_exists()?, msg("desktop.external"));
-        let exe = match std::env::var_os("APPIMAGE") {
-            Some(path) => PathBuf::from(path),
-            None => std::env::current_exe()?,
+        let entry = if let Some(app_id) = flatpak_app_id() {
+            flatpak_desktop_entry(&app_id)?
+        } else {
+            let exe = match std::env::var_os("APPIMAGE") {
+                Some(path) => PathBuf::from(path),
+                None => std::env::current_exe()?,
+            };
+            ensure!(exe.is_file(), msg("error.file"));
+            desktop_entry(&exe)?
         };
-        ensure!(exe.is_file(), msg("error.file"));
-        write_atomic(&path, desktop_entry(&exe)?.as_bytes())?;
+        write_atomic(&path, entry.as_bytes())?;
     } else if path.exists() {
         ensure!(
             fs::read_to_string(&path)?
@@ -421,5 +465,13 @@ mod tests {
             super::desktop_entry(std::path::Path::new("/home/test/My 100% AppImage")).unwrap();
         assert!(text.contains("Exec=\"/home/test/My 100%% AppImage\"\n"));
         assert!(super::desktop_entry(std::path::Path::new("/home/test/a\nExec=b")).is_err());
+    }
+
+    #[test]
+    fn flatpak_startup_entry_uses_flatpak_run() {
+        let text = super::flatpak_desktop_entry("io.github.skyarse.WorkStash").unwrap();
+        assert!(text.contains("Exec=flatpak run io.github.skyarse.WorkStash\n"));
+        assert!(text.contains("Icon=io.github.skyarse.WorkStash\n"));
+        assert!(super::flatpak_desktop_entry("bad id").is_err());
     }
 }

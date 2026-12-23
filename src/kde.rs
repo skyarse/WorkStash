@@ -17,12 +17,7 @@ use std::{
 
 const MARKER: &str = "X-WorkStash-Action=true";
 const CAP: usize = 512 * 1024;
-fn entries(exe: &Path) -> Result<Vec<(&'static str, String)>> {
-    let base = crate::launcher::desktop_entry(exe)?;
-    let exec = base
-        .lines()
-        .find(|line| line.starts_with("Exec="))
-        .context(msg("error.config"))?;
+fn entries_from_exec(exec: &str) -> Vec<(&'static str, String)> {
     let mut list = Vec::new();
     for (name, en, ru, icon, flag) in [
         (
@@ -50,10 +45,25 @@ fn entries(exe: &Path) -> Result<Vec<(&'static str, String)>> {
         list.push((name,format!("[Desktop Entry]\nType=Application\nName=WorkStash · {en}\nName[ru]=WorkStash · {ru}\nIcon={icon}\n{exec} {flag}\nTerminal=false\nCategories=Office;\n{MARKER}\n")));
     }
     list.push(("kio/servicemenus/workstash.desktop",format!("[Desktop Entry]\nType=Service\nMimeType=application/octet-stream;inode/directory;\nX-KDE-Protocol=file\nActions=workstash;\n{MARKER}\n\n[Desktop Action workstash]\nName=Add to WorkStash\nName[ru]=Добавить в WorkStash\nIcon=document-import\n{exec} --capture-files %F\n")));
-    Ok(list)
+    list
 }
-fn configure(root: &Path, exe: &Path, install: bool) -> Result<()> {
-    let items = entries(exe)?;
+fn entries(exe: &Path) -> Result<Vec<(&'static str, String)>> {
+    let base = crate::launcher::desktop_entry(exe)?;
+    let exec = base
+        .lines()
+        .find(|line| line.starts_with("Exec="))
+        .context(msg("error.config"))?;
+    Ok(entries_from_exec(exec))
+}
+fn entries_for_flatpak(app_id: &str) -> Result<Vec<(&'static str, String)>> {
+    let base = crate::launcher::flatpak_desktop_entry(app_id)?;
+    let exec = base
+        .lines()
+        .find(|line| line.starts_with("Exec="))
+        .context(msg("error.config"))?;
+    Ok(entries_from_exec(exec))
+}
+fn apply_entries(root: &Path, items: Vec<(&'static str, String)>, install: bool) -> Result<()> {
     for (name, _) in &items {
         let file = root.join(name);
         if file.try_exists()? {
@@ -75,6 +85,12 @@ fn configure(root: &Path, exe: &Path, install: bool) -> Result<()> {
     }
     Ok(())
 }
+fn configure(root: &Path, exe: &Path, install: bool) -> Result<()> {
+    apply_entries(root, entries(exe)?, install)
+}
+fn configure_flatpak(root: &Path, app_id: &str, install: bool) -> Result<()> {
+    apply_entries(root, entries_for_flatpak(app_id)?, install)
+}
 pub fn settings(app: &mut App, ui: &mut egui::Ui) {
     let lang = app.lang();
     ui.collapsing(tr(lang, "desk.kde"), |ui| {
@@ -93,11 +109,15 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
             for (install, key) in [(true, "kde.add"), (false, "kde.remove")] {
                 if ui.button(tr(lang, key)).clicked() {
                     let r = (|| -> Result<()> {
-                        let base = crate::collections::default_dir()?;
+                        let root = crate::launcher::host_xdg_data_home()
+                            .context(msg("error.config"))?;
+                        if let Some(app_id) = crate::launcher::flatpak_app_id() {
+                            return configure_flatpak(&root, &app_id, install);
+                        }
                         let exe = std::env::var_os("APPIMAGE")
                             .map(PathBuf::from)
                             .unwrap_or(std::env::current_exe()?);
-                        configure(base.parent().context(msg("error.config"))?, &exe, install)
+                        configure(&root, &exe, install)
                     })();
                     app.status = match r {
                         Ok(()) => tr(lang, "kde.done").into(),
@@ -316,6 +336,20 @@ mod tests {
         assert_eq!(note.summary.title, "one");
         assert_eq!(note.summary.section, 1);
         assert_eq!(note.body, "one\ntwo");
+        Ok(())
+    }
+    #[test]
+    fn kde_files_support_flatpak_launch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        configure_flatpak(temp.path(), "io.github.skyarse.WorkStash", true)?;
+        let menu = temp.path().join("kio/servicemenus/workstash.desktop");
+        let text = fs::read_to_string(&menu)?;
+        assert!(text.contains("Exec=flatpak run io.github.skyarse.WorkStash --capture-files %F"));
+        let note = temp.path().join("applications/workstash-note.desktop");
+        let note_text = fs::read_to_string(&note)?;
+        assert!(note_text.contains("Exec=flatpak run io.github.skyarse.WorkStash --quick-note"));
+        configure_flatpak(temp.path(), "io.github.skyarse.WorkStash", false)?;
+        assert!(!menu.exists());
         Ok(())
     }
 }

@@ -8,6 +8,18 @@ A local-first Linux desktop workspace for notes, reusable prompt templates, AI s
 
 ## Install & Update
 
+### Flatpak
+
+Download `WorkStash-<version>-x86_64.flatpak` and `SHA256SUMS` from a release that includes Flatpak bundles (or test builds from the `dev` branch in GitHub Actions):
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+flatpak install --user WorkStash-<version>-x86_64.flatpak
+flatpak run io.github.skyarse.WorkStash
+```
+
+### AppImage
+
 Download `WorkStash-x86_64.AppImage` and `SHA256SUMS` from the [latest GitHub Release](https://github.com/skyarse/WorkStash/releases/latest):
 
 ```bash

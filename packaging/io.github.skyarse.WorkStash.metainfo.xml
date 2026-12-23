@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.skyarse.WorkStash</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-only</project_license>
+  <name>WorkStash</name>
+  <summary>Local workspace for notes, prompts, workflows, and project files</summary>
+  <summary xml:lang="ru">Локальное рабочее пространство для заметок, промптов, workflow и файлов проектов</summary>
+  <developer id="io.github.skyarse">
+    <name>skyarse</name>
+  </developer>
+  <description>
+    <p>Organize Markdown notes, reusable prompt templates, AI skills, n8n workflows, CSV tables, Joplin exports, encrypted credentials, and project files in a local-first desktop library backed by SQLite FTS5 and the desktop Secret Service.</p>
+    <p xml:lang="ru">Храните заметки в Markdown, шаблоны промптов, AI-скиллы, workflow n8n, CSV-таблицы, архивы Joplin, зашифрованные секреты и файлы проектов в локальной библиотеке на базе SQLite FTS5 и системного хранилища ключей.</p>
+  </description>
+  <launchable type="desktop-id">io.github.skyarse.WorkStash.desktop</launchable>
+  <url type="homepage">https://github.com/skyarse/WorkStash</url>
+  <url type="bugtracker">https://github.com/skyarse/WorkStash/issues</url>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-23"/>
+  </releases>
+</component>

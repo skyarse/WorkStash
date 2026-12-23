@@ -12,9 +12,18 @@ use zeroize::Zeroizing;
 
 pub fn notify(message: &'static str) {
     thread::spawn(move || {
-        let _ = Command::new("notify-send")
+        if Command::new("notify-send")
             .args(["--", "WorkStash", message])
-            .status();
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return;
+        }
+        let _ = pollster::block_on(async {
+            let proxy = ashpd::desktop::notification::NotificationProxy::new().await?;
+            let note = ashpd::desktop::notification::Notification::new("WorkStash").body(message);
+            proxy.add_notification("workstash-notice", note).await
+        });
     });
 }
 
