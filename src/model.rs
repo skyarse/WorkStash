@@ -5,6 +5,8 @@ use std::fmt;
 pub enum EntryKind {
     Note,
     Prompt,
+    Bookmark,
+    Snippet,
     Credential,
     Joplin,
     Workflow,
@@ -16,9 +18,11 @@ pub enum EntryKind {
 }
 
 impl EntryKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 12] = [
         Self::Note,
         Self::Prompt,
+        Self::Bookmark,
+        Self::Snippet,
         Self::Credential,
         Self::Joplin,
         Self::Workflow,
@@ -33,6 +37,8 @@ impl EntryKind {
         match self {
             Self::Note => "note",
             Self::Prompt => "prompt",
+            Self::Bookmark => "bookmark",
+            Self::Snippet => "snippet",
             Self::Credential => "credential",
             Self::Joplin => "joplin",
             Self::Workflow => "workflow",
@@ -48,6 +54,8 @@ impl EntryKind {
         match raw {
             "note" | "Заметка" => Self::Note,
             "prompt" | "Промпт" => Self::Prompt,
+            "bookmark" => Self::Bookmark,
+            "snippet" => Self::Snippet,
             "credential" | "Credential" => Self::Credential,
             "joplin" | "Joplin" => Self::Joplin,
             "workflow" | "Workflow" => Self::Workflow,
@@ -63,6 +71,8 @@ impl EntryKind {
         let key = match self {
             Self::Note => "kind.note",
             Self::Prompt => "kind.prompt",
+            Self::Bookmark => "kind.bookmark",
+            Self::Snippet => "kind.snippet",
             Self::Credential => "kind.credential",
             Self::Joplin => "kind.joplin",
             Self::Workflow => "kind.workflow",
@@ -79,6 +89,8 @@ impl EntryKind {
         let key = match self {
             Self::Note => "tab.note",
             Self::Prompt => "tab.prompt",
+            Self::Bookmark => "tab.bookmark",
+            Self::Snippet => "tab.snippet",
             Self::Credential => "tab.credential",
             Self::Joplin => "tab.joplin",
             Self::Workflow => "tab.workflow",
@@ -102,14 +114,25 @@ impl EntryKind {
     pub fn is_text(self) -> bool {
         matches!(
             self,
-            Self::Note | Self::Prompt | Self::Joplin | Self::Document | Self::Skill
+            Self::Bookmark
+                | Self::Snippet
+                | Self::Note
+                | Self::Prompt
+                | Self::Joplin
+                | Self::Document
+                | Self::Skill
         )
     }
 
     pub fn is_editable(self) -> bool {
         matches!(
             self,
-            Self::Note | Self::Prompt | Self::Credential | Self::Joplin
+            Self::Bookmark
+                | Self::Snippet
+                | Self::Note
+                | Self::Prompt
+                | Self::Credential
+                | Self::Joplin
         )
     }
 
@@ -137,6 +160,7 @@ pub struct EntrySummary {
     pub source: Option<String>,
     pub token: String,
     pub favorite: bool,
+    pub last_used: i64,
     pub created_at: i64,
     pub updated_at: i64,
     pub tags: Vec<String>,
@@ -184,6 +208,9 @@ pub struct EntryRevision {
 
 #[derive(Clone, Debug)]
 pub struct EntryDetail {
+    pub related: Vec<i64>,
+    pub fields: EntryFields,
+    pub secrets: Vec<(String, String)>,
     pub summary: EntrySummary,
     pub body: String,
     pub workflow_creds: Vec<WorkflowCredential>,
@@ -202,9 +229,62 @@ pub struct N8nProfile {
 
 #[derive(Clone, Debug)]
 pub struct DraftRecord {
+    pub fields: EntryFields,
     pub section: i64,
     pub kind: EntryKind,
     pub title: String,
     pub body: String,
     pub tags: String,
+}
+
+pub struct Draft {
+    pub fields: EntryFields,
+    pub id: Option<i64>,
+    pub section: i64,
+    pub kind: EntryKind,
+    pub title: String,
+    pub body: String,
+    pub tags: String,
+    pub restored: bool,
+    pub dirty_since: Option<std::time::Instant>,
+}
+
+/// Non-secret metadata only. Store passwords and tokens in Secret Service or the encrypted vault.
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct EntryFields {
+    pub login: String,
+    pub url: String,
+    pub expires: String,
+    pub host: String,
+    pub port: String,
+    pub os: String,
+    pub purpose: String,
+    pub state: String,
+    pub language: String,
+}
+
+pub fn web_url(input: &str) -> anyhow::Result<url::Url> {
+    let invalid = crate::i18n::msg("error.web_url");
+    let url = url::Url::parse(input.trim()).map_err(|_| anyhow::anyhow!(invalid))?;
+    anyhow::ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none(),
+        invalid
+    );
+    Ok(url)
+}
+
+pub fn expiry(value: &str) -> anyhow::Result<Option<time::Date>> {
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    let date = time::Date::parse(
+        value.trim(),
+        time::macros::format_description!("[year]-[month]-[day]"),
+    )
+    .map_err(|_| anyhow::anyhow!(crate::i18n::msg("error.date")))?;
+    Ok(Some(date))
 }

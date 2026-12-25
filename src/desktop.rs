@@ -1,3 +1,4 @@
+use crate::i18n::{msg, msg_fmt};
 use anyhow::{anyhow, ensure, Context, Result};
 use eframe::egui;
 use sha2::{Digest, Sha256};
@@ -9,12 +10,33 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+pub fn notify(message: &'static str) {
+    thread::spawn(move || {
+        if Command::new("notify-send")
+            .args(["--", "WorkStash", message])
+            .status()
+            .is_ok_and(|status| status.success())
+        {
+            return;
+        }
+        let _ = pollster::block_on(async {
+            let proxy = ashpd::desktop::notification::NotificationProxy::new().await?;
+            let note = ashpd::desktop::notification::Notification::new("WorkStash").body(message);
+            proxy.add_notification("workstash-notice", note).await
+        });
+    });
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Picker {
     File,
     Folder,
     Joplin,
+    NotebookFolder,
+    Schedule,
+    Passwords,
     Library,
+    Html(i64),
     ExportSkill(i64),
     BackupLibrary,
     ExportEntry { id: i64, default_name: String },
@@ -26,25 +48,35 @@ pub fn choose_async(picker: Picker, ctx: egui::Context) -> mpsc::Receiver<Option
     thread::spawn(move || {
         let dialog = rfd::FileDialog::new();
         let chosen = match picker {
-            Picker::File => dialog.set_title("Выберите файл").pick_file(),
-            Picker::Folder => dialog.set_title("Выберите папку").pick_folder(),
-            Picker::Library => dialog
-                .set_title("Выберите папку для библиотеки WorkStash")
-                .pick_folder(),
-            Picker::Joplin => dialog
-                .set_title("Выберите архив Joplin (.jex)")
-                .add_filter("Архив Joplin", &["jex", "JEX"])
+            Picker::Passwords => dialog
+                .add_filter(msg("safe.import"), &["csv", "json"])
                 .pick_file(),
-            Picker::ExportSkill(_) => dialog
-                .set_title("Выберите папку для экспорта навыка")
-                .pick_folder(),
+            Picker::File => dialog.set_title(msg("picker.file")).pick_file(),
+            Picker::Schedule | Picker::Folder => {
+                dialog.set_title(msg("picker.folder")).pick_folder()
+            }
+            Picker::Library => dialog.set_title(msg("picker.library")).pick_folder(),
+            Picker::NotebookFolder => dialog.set_title(msg("import.folder")).pick_folder(),
+            Picker::Joplin => dialog
+                .set_title(msg("picker.joplin"))
+                .add_filter(
+                    msg("picker.jex_filter"),
+                    &["jex", "JEX", "md", "markdown", "html", "htm", "MD", "HTML"],
+                )
+                .pick_file(),
+            Picker::ExportSkill(_) => dialog.set_title(msg("picker.skill")).pick_folder(),
             Picker::BackupLibrary => dialog
-                .set_title("Сохранить резервную копию библиотеки")
+                .set_title(msg("picker.backup"))
                 .set_file_name("WorkStash-backup.tar.gz")
-                .add_filter("Архив tar.gz", &["gz", "tgz"])
+                .add_filter(msg("picker.tar_filter"), &["gz", "tgz"])
+                .save_file(),
+            Picker::Html(_) => dialog
+                .set_title(msg("book.html"))
+                .set_file_name("WorkStash.html")
+                .add_filter("HTML", &["html"])
                 .save_file(),
             Picker::ExportEntry { default_name, .. } => dialog
-                .set_title("Экспортировать запись")
+                .set_title(msg("picker.entry"))
                 .set_file_name(&default_name)
                 .save_file(),
         };
@@ -65,9 +97,7 @@ pub fn open_in_file_manager(path: &Path) -> Result<()> {
     let target = if path.is_dir() {
         path.to_path_buf()
     } else {
-        path.parent()
-            .context("Не найдена родительская папка")?
-            .to_path_buf()
+        path.parent().context(msg("error.parent"))?.to_path_buf()
     };
     open_path(target);
     Ok(())
@@ -117,40 +147,44 @@ fn secret_attrs(token: &str) -> [(&'static str, &str); 2] {
 }
 
 fn store_secret_blocking(token: &str, secret: &str) -> Result<()> {
-    ensure!(!secret.is_empty(), "Введите секрет");
+    ensure!(!secret.is_empty(), msg("error.secret_empty"));
     pollster::block_on(async {
-        let keyring = oo7::Keyring::new()
-            .await
-            .map_err(|e| anyhow!("Хранилище Secret Service недоступно: {e}"))?;
+        let keyring = oo7::Keyring::new().await.map_err(|e| {
+            anyhow!(msg_fmt(
+                "error.keyring_unavailable",
+                &[("error", &e.to_string())]
+            ))
+        })?;
         let attrs = secret_attrs(token);
         keyring
             .create_item("WorkStash", &attrs.as_slice(), secret.as_bytes(), true)
             .await
-            .map_err(|e| anyhow!("Не удалось сохранить секрет в системном хранилище: {e}"))?;
+            .map_err(|e| anyhow!(msg_fmt("error.keyring_save", &[("error", &e.to_string())])))?;
         Ok(())
     })
 }
 
 fn read_secret_blocking(token: &str) -> Result<Zeroizing<String>> {
     pollster::block_on(async {
-        let keyring = oo7::Keyring::new()
-            .await
-            .map_err(|e| anyhow!("Хранилище Secret Service недоступно: {e}"))?;
+        let keyring = oo7::Keyring::new().await.map_err(|e| {
+            anyhow!(msg_fmt(
+                "error.keyring_unavailable",
+                &[("error", &e.to_string())]
+            ))
+        })?;
         let attrs = secret_attrs(token);
         let items = keyring
             .search_items(&attrs.as_slice())
             .await
-            .map_err(|e| anyhow!("Ошибка чтения системного хранилища: {e}"))?;
-        let item = items
-            .first()
-            .context("Секрет не найден или хранилище заблокировано")?;
+            .map_err(|e| anyhow!(msg_fmt("error.keyring_read", &[("error", &e.to_string())])))?;
+        let item = items.first().context(msg("error.secret_missing"))?;
         let raw = item
             .secret()
             .await
-            .map_err(|e| anyhow!("Не удалось расшифровать секрет: {e}"))?;
+            .map_err(|e| anyhow!(msg_fmt("error.decrypt", &[("error", &e.to_string())])))?;
         let raw_bytes = Zeroizing::new(raw.as_bytes().to_vec());
         let text = std::str::from_utf8(&raw_bytes)
-            .context("Секрет повреждён (не UTF-8)")?
+            .context(msg("error.secret_encoding"))?
             .to_owned();
         Ok(Zeroizing::new(text))
     })
@@ -161,17 +195,21 @@ fn delete_secrets_blocking(tokens: &[String]) -> Result<()> {
         return Ok(());
     }
     pollster::block_on(async {
-        let keyring = oo7::Keyring::new()
-            .await
-            .map_err(|e| anyhow!("Хранилище Secret Service недоступно: {e}"))?;
+        let keyring = oo7::Keyring::new().await.map_err(|e| {
+            anyhow!(msg_fmt(
+                "error.keyring_unavailable",
+                &[("error", &e.to_string())]
+            ))
+        })?;
         let mut first_error = None;
         for token in tokens {
             let attrs = secret_attrs(token);
             if let Err(e) = keyring.delete(&attrs.as_slice()).await {
                 if first_error.is_none() {
-                    first_error = Some(anyhow!(
-                        "Не удалось удалить секрет из системного хранилища: {e}"
-                    ));
+                    first_error = Some(anyhow!(msg_fmt(
+                        "error.keyring_delete",
+                        &[("error", &e.to_string())]
+                    )));
                 }
             }
         }
@@ -212,21 +250,25 @@ pub fn copy_secret(secret: &str, ctx: &egui::Context) -> ([u8; 32], bool) {
 /// Clear the clipboard only if it still holds the secret matching `expected_hash`.
 /// When the secret was copied via Wayland data-control, inspection runs off the UI thread
 /// with a strict size cap and leaves non-text clipboards (images, files) untouched.
-pub fn clear_secret_clipboard(expected_hash: [u8; 32], used_wayland: bool, ctx: &egui::Context) {
-    if used_wayland {
-        thread::spawn(move || {
-            clear_secret_clipboard_wayland(expected_hash);
-        });
-    } else {
-        ctx.copy_text(String::new());
-    }
+pub fn clear_secret_clipboard(expected_hash: [u8; 32], used_wayland: bool) {
+    thread::spawn(move || clear_secret_clipboard_on_exit(expected_hash, used_wayland));
 }
 
-/// Synchronously clear a Wayland secret clipboard on app exit (bounded by size cap).
 pub fn clear_secret_clipboard_on_exit(expected_hash: [u8; 32], used_wayland: bool) {
     if used_wayland {
         clear_secret_clipboard_wayland(expected_hash);
+    } else if let Ok(mut clipboard) = arboard::Clipboard::new() {
+        // Never replace a newer clipboard item, including non-text selections.
+        if let Ok(text) = clipboard.get_text().map(Zeroizing::new) {
+            if matches_secret(text.as_bytes(), expected_hash) {
+                let _ = clipboard.clear();
+            }
+        }
     }
+}
+
+fn matches_secret(data: &[u8], expected_hash: [u8; 32]) -> bool {
+    data.len() as u64 <= MAX_CLIPBOARD_CHECK_BYTES && sha256_bytes(data) == expected_hash
 }
 
 fn clear_secret_clipboard_wayland(expected_hash: [u8; 32]) {
@@ -245,8 +287,7 @@ fn clear_secret_clipboard_wayland(expected_hash: [u8; 32]) {
             .take(MAX_CLIPBOARD_CHECK_BYTES + 1)
             .read_to_end(&mut buf)
             .is_ok()
-            && (buf.len() as u64) <= MAX_CLIPBOARD_CHECK_BYTES
-            && sha256_bytes(&buf) == expected_hash
+            && matches_secret(&buf, expected_hash)
         {
             let _ = clear(ClipboardType::Regular, Seat::All);
         }
@@ -258,4 +299,15 @@ fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     let mut out = [0u8; 32];
     out.copy_from_slice(&digest);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn clipboard_timeout_preserves_newer_content() {
+        let hash = sha256_bytes(b"first");
+        assert!(matches_secret(b"first", hash));
+        assert!(!matches_secret(b"second", hash));
+    }
 }

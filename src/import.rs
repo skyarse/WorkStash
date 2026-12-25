@@ -1,9 +1,16 @@
+use crate::i18n::msg_fmt;
 use crate::{joplin, library::Library};
 use anyhow::Result;
 use eframe::egui;
 use std::{path::PathBuf, sync::mpsc, thread};
 
+pub struct Decision {
+    pub preview: joplin::Preview,
+    pub reply: mpsc::Sender<joplin::Preview>,
+    pub detail: Option<usize>,
+}
 pub enum Update {
+    Preview(Decision),
     Progress(usize),
     Finished(Result<String>),
 }
@@ -15,7 +22,17 @@ pub struct ImportJob {
 }
 
 impl ImportJob {
+    #[cfg(test)]
     pub fn start(parent: PathBuf, section: i64, paths: Vec<PathBuf>, ctx: egui::Context) -> Self {
+        Self::launch(parent, section, paths, false, ctx)
+    }
+    pub fn launch(
+        parent: PathBuf,
+        section: i64,
+        paths: Vec<PathBuf>,
+        notebook: bool,
+        ctx: egui::Context,
+    ) -> Self {
         let total = paths.len();
         let (send, updates) = mpsc::channel();
         thread::spawn(move || {
@@ -25,8 +42,18 @@ impl ImportJob {
                 let mut added = 0;
                 let mut failed = 0;
                 for (index, path) in paths.into_iter().enumerate() {
-                    let result = if joplin::is_archive(&path) {
-                        joplin::import(&mut library, &path)
+                    let result = if notebook || joplin::is_archive(&path) {
+                        joplin::import_with(&mut library, &path, |preview| {
+                            let (reply, rx) = mpsc::channel();
+                            send.send(Update::Preview(Decision {
+                                preview,
+                                reply,
+                                detail: None,
+                            }))
+                            .ok()?;
+                            ctx.request_repaint();
+                            rx.recv().ok()
+                        })
                     } else {
                         library.import(section, &path).map(|()| String::new())
                     };
@@ -44,7 +71,16 @@ impl ImportJob {
                     ctx.request_repaint();
                 }
                 if added > 0 || failed > 0 {
-                    messages.insert(0, format!("Добавлено: {added}. Ошибок: {failed}."));
+                    messages.insert(
+                        0,
+                        msg_fmt(
+                            "status.import_result",
+                            &[
+                                ("added", &added.to_string()),
+                                ("failed", &failed.to_string()),
+                            ],
+                        ),
+                    );
                 }
                 Ok(messages.join("\n"))
             })();
@@ -81,6 +117,7 @@ mod tests {
         let mut progress = Vec::new();
         let message = loop {
             match job.updates.recv_timeout(Duration::from_secs(5))? {
+                Update::Preview(_) => panic!(),
                 Update::Progress(done) => progress.push(done),
                 Update::Finished(result) => break result?,
             }

@@ -8,6 +8,18 @@ A local-first Linux desktop workspace for notes, reusable prompt templates, AI s
 
 ## Install & Update
 
+### Flatpak
+
+Download `WorkStash-<version>-x86_64.flatpak` and `SHA256SUMS` from a release that includes Flatpak bundles (or test builds from the `dev` branch in GitHub Actions):
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+flatpak install --user WorkStash-<version>-x86_64.flatpak
+flatpak run io.github.skyarse.WorkStash
+```
+
+### AppImage
+
 Download `WorkStash-x86_64.AppImage` and `SHA256SUMS` from the [latest GitHub Release](https://github.com/skyarse/WorkStash/releases/latest):
 
 ```bash
@@ -25,13 +37,46 @@ For desktop menu integration and automatic delta updates via `.zsync`, open the 
 - **AI skills:** Import skill folders containing `SKILL.md` (validated against symlinks and size/file-count limits), inspect parsed YAML frontmatter (`name`, `description`) and nested files in-app, and export skills back to any project directory with collision checks.
 - **n8n workflows & data tables:** Connect over HTTPS with API keys stored in the desktop keyring, import offline JSON snapshots, index workflow credentials bidirectionally with **Access cards**, view change summaries and rollback previous revisions, and refresh a single entry or all entries from a server.
 - **Joplin (`.jex`) & CSV/table viewer:** Native Rust `.jex` import preserving notebook hierarchy, tags, attachments, timestamps, and clickable in-app note links (`← Back` history). HTML notes open as private offline previews (`0700`/`0600`) with strict CSP. Built-in table viewer handles n8n snapshots and UTF-8 / Windows-1251 CSVs with row filtering and click-to-copy cells.
-- **Secrets & privacy:** Passwords, tokens, and n8n API keys live in the desktop Secret Service (`oo7`), stay wrapped in `zeroize` memory, and copy on Wayland with `x-kde-passwordManagerHint=secret` and automatic 30-second clipboard clearing.
+- **Secrets & privacy:** System passwords, tokens, and saved n8n API keys live in the desktop Secret Service (`oo7`), stay wrapped in `zeroize` memory, and copy on Wayland with `x-kde-passwordManagerHint=secret` and automatic 30-second clipboard clearing.
 - **Hot backups & export:** Create a consistent `.tar.gz` library backup via SQLite `VACUUM INTO` without closing the app (desktop keyring secrets are not included in backups), or export individual entries (`.md`, `.json`, `.csv`).
 - **Themes & languages:** Supports **System**, **Light**, and **Dark** themes and **System**, **English**, and **Russian** interface languages without restarting.
 
+## Workspace, Notes, Vault & Desktop Integration
+
+When upgrading from `v0.1.0`, back up your library first: opening an older catalog upgrades it to schema 8. Back up the desktop keyring separately.
+
+- **Workspace** supports nested sections, colors and custom icons. Select a parent before creating a subsection. Drag a material or a selection onto a section to move it. Right-click a material to pin it or open a tab. Use **Links** to connect related materials. **Settings → Workspace → Apply workspace template** adds a starter tree for infrastructure, AI and automation. Existing materials stay in place.
+- **Notes** have visual and Markdown editing modes, text styles, checklists, editable tables, syntax-highlighted code and clipboard images. Use `Ctrl+S` to save and `F11` to focus on a material. Use `Esc` to return to the catalog. WorkStash keeps the last 20 saved text revisions per note or prompt. Pasted images are stored locally and embedded into Markdown exports as PNG data URLs. Viewer support for embedded images and inline styles varies.
+- **Import** accepts JEX archives, RAW directories, Markdown with optional YAML front matter, and HTML files or directories. Use the dedicated import options under **+ Add**. Select the export root so relative links and attachments can be resolved together. Review notebooks and text excerpts before importing. Joplin IDs identify JEX and RAW notes. Markdown and HTML use the export folder name and relative path. Matches are skipped by default. Opt in to replace matching text and tags, and resolve outstanding drafts first.
+- **Formatting** depends on the source. Markdown preserves structure and the visual editor supports a subset of inline markup. Use source mode for advanced markup and notes over 512 KiB. HTML opens in the offline browser preview. Custom Joplin fonts, themes and CSS may render differently.
+- **Quick jump** uses the catalog search row. Press `Ctrl+K` to search across sections, then use the arrow keys to select a result. Press `Enter` to open, `Shift+Enter` to copy text or a bookmark URL, or `Esc` to resume the previous filter. `Ctrl+F` searches the current view.
+- **Recent** lists opened and copied items. **Trash** keeps files and linked secrets until you confirm permanent deletion. Restoring an item returns it to its original section or to Inbox if the section was removed.
+- **Bookmarks and code snippets** support HTTP(S) links and syntax highlighting. **Access cards** support a login, URL, expiration date, multiple named secrets and a password generator. Save generated values explicitly with **Save secret**. URLs, logins, field names and notes are searchable or visible in the library. Keep sensitive values in the secret fields.
+- **Settings** offers optional login startup, system tray and a desktop shortcut for quick jump while WorkStash is running. The shortcut requires the desktop GlobalShortcuts portal, which chooses the final binding (suggested `Ctrl+Alt+Space`). Closing the window keeps the app running only with an active tray. Use the tray menu to quit.
+
+### Daily work
+
+- **Home** shows recently used and pinned items, frequently used snippets, favorite prompts and access cards due within 14 days. Use **+ Add** for imports. `Ctrl+N` opens a separate quick note that saves to Inbox. Save or discard it before exiting.
+- **Organization** includes materials from subsections. Drag sections onto a parent or onto Inbox to return them to the top level. Use their context menu to change the order. Drag a material onto another to switch to manual order. Reorder open tabs by dragging them. WorkStash remembers tabs, collapsed sections and manual order per library. Toggle the side panels with `Ctrl+F1` and `Ctrl+F2`.
+- **Search** accepts filters such as `#linux type:prompt`, `type:password`, `type:workflow`, `section:Servers` and `is:favorite`. If there are no matches, search tries the other English or Russian keyboard layout and simple title typos.
+- **Editing** includes a split Markdown preview, find and replace, templates, collapsible headings and a contents menu. Drop a PNG or JPEG onto an open note to append it. Adjust the image width in visual mode. Use `[[Exact title]]` for links to unique titles. Compare saved versions before restoring one. To make a PDF, export HTML and use `Ctrl+P` in your browser. The printable copy supports a subset of editor styles and local WorkStash images. It omits remote images, Joplin attachments and arbitrary HTML.
+- **Prompts** support model tags, an approximate token count based on character length, default values like `{{language=Rust}}` and choices like `{{tone=brief|detailed}}`. Use **SKILL.md · GitHub** to review one public file from a GitHub file URL. The editor updates the library copy after confirmation. It does not fetch supporting scripts or run code.
+- **Equipment** uses an access card with an address, SSH port, OS, purpose and status. Test the saved endpoint on demand or open SSH via Konsole. Credentials are never inserted into a shell command.
+- **n8n** includes a searchable graph and parameter viewer for snapshots up to 2 MiB and 1,500 nodes. Review dependencies before sending a new workflow copy. The explicit HTTPS export sends nodes and connections including embedded data and credential references. The new copy uses default settings. Recheck credentials and table references on the destination. Existing workflows are left unchanged.
+- **KDE integration** in Settings installs optional application shortcuts discoverable through KRunner and a local file menu in Dolphin. Reinstall them if the AppImage moves. The selection shortcut reads the Wayland primary selection into an unsaved note. The desktop must support primary selection. Choose `Ctrl+K`, `Ctrl+J` or `Ctrl+G` for in-app quick jump. Desktop notifications use `notify-send` when enabled.
+- **Appearance** controls accent, text size, monospace text, compact spacing and a black background in dark mode. Module switches hide creation actions. Existing data remains accessible.
+
+### Libraries and private values
+
+On first launch with no saved library path, WorkStash creates a library under `$XDG_DATA_HOME/workstash` (normally `~/.local/share/workstash`). Switching libraries opens a different collection. In Settings you can name libraries, inspect their size, copy a library to a new directory or restore a trusted archive there. Both operations preserve the original. Daily backups run while the app is open and unlocked. Keep space available for full archives. Copies on the same desktop can still refer to the same keyring entries.
+
+Use **Settings → Encrypted secrets** to create a vault. Save each value explicitly in the vault or the system keyring. The vault encrypts its own password and TOTP values with XChaCha20-Poly1305 and derives a key from the master password with Argon2id. Use a Base32 seed for six-digit SHA-1 codes with a 30-second period. `Ctrl+L` or the inactivity timeout locks the interface. **The catalog, login names, labels, notes, workflows and ordinary files are readable on disk.** The master password cannot be recovered. Back up the library and system keyring separately.
+
+The vault imports login records from KeePassXC CSV and unencrypted Bitwarden CSV or JSON up to 16 MiB. Groups and folders become tags. Imports add new cards and skip records without a name or password. Protect the plaintext export. Use the duplicate check to identify reused vault passwords.
+
 ## Storage
 
-WorkStash stores its SQLite catalog (`catalog.sqlite3`) and imported files inside a private `WorkStash.library` (`0700`) folder in the directory you choose. Workflow JSON and data table snapshots preserve their original contents — treat the library folder as private. Manually entered secrets and saved n8n API keys are stored separately in your desktop keyring, which should be backed up independently.
+WorkStash stores its SQLite catalog (`catalog.sqlite3`) and imported files inside a private `WorkStash.library` (`0700`) folder in the directory you choose. Workflow JSON and data table snapshots preserve their original contents — treat the library folder as private. System secrets and saved n8n profile keys live in your desktop keyring. Library backups include encrypted vault data. Back up the keyring independently.
 
 ## License
 

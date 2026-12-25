@@ -1,57 +1,59 @@
-use crate::{
-    app::App, catalog::Scope, desktop::Picker, i18n::tr, panel::Panel, ui::navigation_button,
-};
+use super::icons::Icon;
+use crate::{app::App, catalog::Scope, desktop::Picker, i18n::tr, panel::Panel};
 use eframe::egui::{self, RichText};
 
 pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
     let lang = app.lang();
     ui.label(RichText::new("WorkStash").size(23.).strong());
-    ui.add_space(13.);
-    for (scope, key) in [(Scope::All, "nav.all"), (Scope::Favorites, "nav.favorites")] {
-        if navigation_button(
-            ui,
-            app.scope == scope && app.tag_filter.is_none(),
-            tr(lang, key),
+    ui.add_space(9.);
+    ui.spacing_mut().item_spacing.y = 4.;
+    ui.spacing_mut().icon_spacing = 9.;
+    if ui
+        .add(
+            egui::Button::new(tr(lang, "desk.home"))
+                .min_size(egui::vec2(ui.available_width(), 30.))
+                .selected(app.desk.home),
         )
         .clicked()
-        {
+        && app.flush_draft_now()
+    {
+        app.switch_scope(Scope::All);
+        app.desk.home = true;
+    }
+    for (scope, key, icon) in [
+        (Scope::All, "nav.all", Icon::Grid),
+        (Scope::Favorites, "nav.favorites", Icon::Star),
+        (Scope::Recent, "nav.recent", Icon::Clock),
+        (Scope::Trash, "nav.trash", Icon::Trash),
+    ] {
+        let button = egui::Button::image_and_text(
+            icon.image(ui, 16., ui.visuals().text_color()),
+            tr(lang, key),
+        )
+        .min_size(egui::vec2(ui.available_width(), 32.))
+        .corner_radius(7)
+        .selected(!app.desk.home && app.scope == scope && app.tag_filter.is_none());
+        if ui.add(button).clicked() {
             app.switch_scope(scope);
         }
     }
 
-    ui.add_space(14.);
+    ui.add_space(12.);
     ui.horizontal(|ui| {
         ui.label(RichText::new(tr(lang, "nav.sections")).strong().weak());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let button = ui.button(tr(lang, "nav.add_section"));
             if button.clicked() {
                 app.section_name.clear();
+                app.workspace.edit = Default::default();
+                app.workspace.edit.parent = app.scope.section().filter(|id| *id != 1);
             }
             app.trigger(&button, Panel::Section);
         });
     });
 
-    let mut destination = None;
     let mut toggle_tag: Option<String> = None;
-    let tags_height = if app.tags.is_empty() { 0. } else { 150. };
-    egui::ScrollArea::vertical()
-        .id_salt("sections-list")
-        .max_height((ui.available_height() - 86. - tags_height).max(35.))
-        .show(ui, |ui| {
-            for (id, name) in &app.sections {
-                let scope = Scope::Section(*id);
-                if navigation_button(ui, app.scope == scope && app.tag_filter.is_none(), name)
-                    .on_hover_text(name)
-                    .clicked()
-                {
-                    destination = Some(scope);
-                }
-            }
-        });
-    if let Some(scope) = destination {
-        app.switch_scope(scope);
-    }
-
+    super::organize::tree(app, ui);
     if !app.tags.is_empty() {
         ui.add_space(10.);
         ui.horizontal(|ui| {
@@ -79,6 +81,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             });
     }
     if let Some(tag) = toggle_tag {
+        if app.desk.home || app.scope == Scope::Trash {
+            app.switch_scope(Scope::All);
+        }
         if app
             .tag_filter
             .as_deref()

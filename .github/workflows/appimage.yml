@@ -17,9 +17,10 @@ concurrency:
 jobs:
   appimage:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
     outputs:
       tag: ${{ steps.package.outputs.tag }}
+      version: ${{ steps.package.outputs.version }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -30,7 +31,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            appstream \
+            appstream-compose \
             desktop-file-utils \
+            flatpak \
+            gir1.2-flatpak-1.0 \
+            librsvg2-common \
+            python3-gi \
             squashfs-tools \
             zsync \
             xvfb \
@@ -67,6 +74,7 @@ jobs:
           cargo test --locked
           cargo build --release --locked
           desktop-file-validate packaging/io.github.skyarse.WorkStash.desktop
+          appstreamcli validate --no-net packaging/io.github.skyarse.WorkStash.metainfo.xml
 
       - name: Package AppImage
         id: package
@@ -106,7 +114,35 @@ jobs:
           grep -aFxq "URL: $file_url" "$appimage.zsync"
           grep -aFxq "SHA-1: $appimage_sha1" "$appimage.zsync"
           (cd dist && sha256sum WorkStash-x86_64.AppImage WorkStash-x86_64.AppImage.zsync > SHA256SUMS)
-          printf 'tag=v%s\n' "$version" >> "$GITHUB_OUTPUT"
+          printf 'tag=v%s\nversion=%s\n' "$version" "$version" >> "$GITHUB_OUTPUT"
+
+      - name: Package and verify Flatpak
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(target/release/workstash --version)
+          channel=dev
+          bundle="WorkStash-${version}-dev-x86_64.flatpak"
+          if [[ "${GITHUB_REF}" == refs/heads/main ]]; then
+            channel=stable
+            bundle="WorkStash-${version}-x86_64.flatpak"
+          fi
+          flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          flatpak --user install -y --no-related --no-deps flathub org.freedesktop.Platform//25.08
+          WORKSTASH_CHANNEL="$channel" WORKSTASH_BIN="$PWD/target/release/workstash" \
+            bash packaging/build-flatpak.sh "$PWD/dist/$bundle"
+          flatpak --user install -y --no-deps --bundle "dist/$bundle"
+          app=io.github.skyarse.WorkStash
+          flatpak --user info --show-ref "$app//$channel" | grep -Fx "app/$app/x86_64/$channel"
+          installed=$(flatpak --user info --show-location "$app//$channel")
+          cmp "$installed/files/bin/workstash" target/release/workstash
+          test -s "$installed/files/share/licenses/$app/LICENSE"
+          desktop="$installed/export/share/applications/$app.desktop"
+          desktop-file-validate "$desktop"
+          python3 tests/flatpak_bundle.py "dist/$bundle" "$desktop"
+          test "$(flatpak run --user --branch="$channel" "$app" --version)" = "$version"
+          (cd dist && sha256sum WorkStash-x86_64.AppImage WorkStash-x86_64.AppImage.zsync "$bundle" > SHA256SUMS)
+          (cd dist && sha256sum --check SHA256SUMS)
 
       - name: Smoke test AppImage window
         run: |
@@ -139,6 +175,7 @@ jobs:
     with:
       title: Trivy pre-release scan (${{ github.ref_name }})
       appimage-artifact: WorkStash-x86_64-AppImage
+      flatpak-artifact: WorkStash-x86_64-AppImage
       sarif-category: workstash
 
   release:
@@ -152,7 +189,7 @@ jobs:
       group: release-main
       cancel-in-progress: false
     steps:
-      - name: Download tested AppImage
+      - name: Download tested packages
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: WorkStash-x86_64-AppImage
@@ -165,9 +202,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.appimage.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.appimage.outputs.version }}
         run: |
           set -euo pipefail
           sha256sum --check SHA256SUMS
+          bundle="WorkStash-${RELEASE_VERSION}-x86_64.flatpak"
+          test -f "$bundle"
 
           if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
             if [[ "$draft" == 'false' ]]; then
@@ -192,4 +232,4 @@ jobs:
 
           gh release create "$RELEASE_TAG" "${tag_options[@]}" \
             --title "WorkStash $RELEASE_TAG" --generate-notes \
-            WorkStash-x86_64.AppImage WorkStash-x86_64.AppImage.zsync SHA256SUMS
+            WorkStash-x86_64.AppImage WorkStash-x86_64.AppImage.zsync "$bundle" SHA256SUMS

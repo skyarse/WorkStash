@@ -1,3 +1,5 @@
+mod directory;
+use crate::i18n::{msg, msg_fmt};
 use crate::{
     library::{
         asset_path, replace_entry_tags_tx, unix_now, upsert_fts_row, Library, MAX_IMPORT_BYTES,
@@ -43,36 +45,78 @@ pub fn is_archive(path: &Path) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("jex"))
 }
 
-pub fn import(library: &mut Library, source: &Path) -> Result<String> {
-    let root = library.root.canonicalize()?;
-    let meta = fs::symlink_metadata(source)?;
-    ensure!(
-        !meta.is_symlink(),
-        "Выберите исходный файл JEX вместо символической ссылки"
-    );
-    ensure!(meta.is_file(), "Выберите файл JEX вне библиотеки");
-    ensure!(
-        meta.len() <= MAX_IMPORT_BYTES,
-        "Размер архива JEX превышает 512 МиБ"
-    );
-    let source_real = source.canonicalize()?;
-    ensure!(
-        !source_real.starts_with(&root),
-        "Выберите файл JEX вне библиотеки"
-    );
+#[derive(Default)]
+pub struct Preview {
+    pub books: Vec<Book>,
+    pub update: bool,
+    pub resources: usize,
+    pub missing: usize,
+}
+pub struct Book {
+    pub key: String,
+    pub label: String,
+    pub notes: Vec<NotePreview>,
+    pub duplicates: usize,
+    pub selected: bool,
+}
 
-    let stem = source_real
+pub struct NotePreview {
+    pub title: String,
+    pub excerpt: String,
+    pub duplicate: bool,
+}
+fn existing(db: &rusqlite::Connection, key: &str) -> Result<Option<(i64, bool)>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT DISTINCT e.id,e.trashed_at IS NOT NULL FROM joplin_items j
+         JOIN entries e ON e.id=j.entry_id WHERE j.kind=1 AND j.item=? LIMIT 2",
+    )?;
+    let ids = stmt
+        .query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(if ids.len() > 1 {
+        Some((0, true))
+    } else {
+        ids.first().copied()
+    })
+}
+
+#[cfg(test)]
+fn import(library: &mut Library, source: &Path) -> Result<String> {
+    import_with(library, source, Some)
+}
+
+pub fn import_with(
+    library: &mut Library,
+    source: &Path,
+    choose: impl FnOnce(Preview) -> Option<Preview>,
+) -> Result<String> {
+    let converted = if is_archive(source) {
+        None
+    } else {
+        Some(directory::convert(source, &library.root)?)
+    };
+    let input = converted.as_ref().map_or(source, |f| f.path());
+    let _guard = library.asset_write_guard()?;
+    let root = library.root.canonicalize()?;
+    let meta = fs::symlink_metadata(input)?;
+    ensure!(!meta.is_symlink(), msg("error.jex_symlink"));
+    ensure!(meta.is_file(), msg("error.jex_location"));
+    ensure!(meta.len() <= MAX_IMPORT_BYTES, msg("error.jex_size"));
+    let source_real = input.canonicalize()?;
+    ensure!(!source_real.starts_with(&root), msg("error.jex_location"));
+
+    let stem = source
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("Архив");
-    let prefix = format!("Joplin — {} — ", readable_name(stem, "Архив"));
+        .unwrap_or(msg("jex.archive"));
+    let prefix = format!("Joplin — {} — ", readable_name(stem, msg("jex.archive")));
     let stage = tempfile::Builder::new()
         .prefix(&prefix)
         .tempdir_in(root.join("files"))?;
     let original = stage.path().join("original.jex");
 
     // Copy archive while hashing so deduplication and integrity checks run on our own copy.
-    let (batch, archive_size) = copy_and_hash(&source_real, &original)?;
+    let (mut batch, archive_size) = copy_and_hash(&source_real, &original)?;
 
     // Fast read-only duplicate check before unpacking the archive.
     let already_exists: bool = library
@@ -85,13 +129,13 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
         .optional()?
         .is_some();
     if already_exists {
-        return Ok("Этот архив Joplin уже импортирован.".into());
+        return Ok(msg("jex.duplicate").into());
     }
 
-    let archive_rel = original
+    let mut archive_rel = original
         .strip_prefix(&root)?
         .to_str()
-        .context("Путь архива не в UTF-8")?
+        .context(msg("error.archive_path"))?
         .to_owned();
 
     // Unpack and parse the entire archive before acquiring SQLite's write lock so UI writes stay responsive.
@@ -110,37 +154,34 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
             tar_entries += 1;
             ensure!(
                 tar_entries <= MAX_IMPORT_FILES,
-                "В архиве JEX слишком много файлов (лимит {MAX_IMPORT_FILES})"
+                msg_fmt(
+                    "error.jex_count",
+                    &[("limit", &MAX_IMPORT_FILES.to_string())]
+                )
             );
-            let mut entry = entry_res.context("Некорректный tar-архив JEX")?;
+            let mut entry = entry_res.context(msg("error.jex_tar"))?;
             let entry_type = entry.header().entry_type();
             if entry_type.is_dir() {
                 let raw_path = entry.path()?.into_owned();
                 normalize_tar_path(&raw_path)?;
                 continue;
             }
-            ensure!(
-                entry_type.is_file(),
-                "Недопустимый путь или тип файла внутри JEX"
-            );
+            ensure!(entry_type.is_file(), msg("error.jex_path"));
             let raw_path = entry.path()?.into_owned();
             let name = normalize_tar_path(&raw_path)?;
             let size = entry.header().size()?;
-            ensure!(size <= archive_size, "Недопустимый размер файла внутри JEX");
+            ensure!(size <= archive_size, msg("error.jex_file_size"));
             ensure!(
                 members.insert(name.clone()),
-                "Повторяющийся файл в архиве: {name}"
+                msg_fmt("error.jex_duplicate", &[("name", &name)])
             );
 
             if let Some(item_id) = match_object_name(&name) {
-                ensure!(
-                    size <= MAX_TEXT_ITEM_BYTES,
-                    "Отдельная текстовая запись превышает 64 МиБ"
-                );
+                ensure!(size <= MAX_TEXT_ITEM_BYTES, msg("error.jex_note_size"));
                 let mut content = String::new();
                 entry
                     .read_to_string(&mut content)
-                    .context("Текстовая запись Joplin не в UTF-8")?;
+                    .context(msg("error.jex_encoding"))?;
                 let parsed = parse_item(&content, &item_id)?;
                 let props_json = serde_json::to_string(&parsed.props)?;
                 if parsed.kind == 1 {
@@ -165,7 +206,7 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
                     });
                 } else if parsed.kind == 2 {
                     let title = if parsed.title.is_empty() {
-                        "Без названия".to_owned()
+                        msg("jex.untitled").to_owned()
                     } else {
                         parsed.title.clone()
                     };
@@ -188,9 +229,9 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
             } else if let Some(item_id) = match_resource_name(&name) {
                 ensure!(
                     !binaries.contains_key(&item_id),
-                    "Два вложения с одним ID: {item_id}"
+                    msg_fmt("error.jex_duplicate_id", &[("id", &item_id)])
                 );
-                let att_dir = stage.path().join("Вложения");
+                let att_dir = stage.path().join(msg("jex.attachments"));
                 fs::create_dir_all(&att_dir)?;
                 let dest = att_dir.join(&item_id);
                 let mut out = fs::OpenOptions::new()
@@ -203,10 +244,7 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
         }
     }
 
-    ensure!(
-        !staged_items.is_empty(),
-        "В архиве не найдены данные Joplin"
-    );
+    ensure!(!staged_items.is_empty(), msg("error.jex_empty"));
 
     // Rename extracted resource binaries to readable filenames before starting the DB transaction.
     let mut resource_count = 0usize;
@@ -227,13 +265,13 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
             .as_str()
             .filter(|s| !s.is_empty())
             .unwrap_or(item.title.as_str());
-        let clean = readable_name(candidate, "Вложение");
+        let clean = readable_name(candidate, msg("jex.attachment"));
         let p = Path::new(&clean);
         let stem = p
             .file_stem()
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or("Вложение");
+            .unwrap_or(msg("jex.attachment"));
         let raw_ext = p
             .extension()
             .and_then(|s| s.to_str())
@@ -255,7 +293,7 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
         let rel = dest
             .strip_prefix(&root)?
             .to_str()
-            .context("Путь вложения не в UTF-8")?
+            .context(msg("error.attachment_path"))?
             .to_owned();
         item.asset = Some(rel);
     }
@@ -266,9 +304,154 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
         }
     }
 
+    let mut books = std::collections::BTreeMap::new();
+    let mut matches = HashMap::new();
+    let db_version = library
+        .db
+        .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?;
+    for note in &notes {
+        let book = books.entry(note.parent_id.clone()).or_insert_with(|| Book {
+            key: note.parent_id.clone(),
+            label: String::new(),
+            notes: Vec::new(),
+            duplicates: 0,
+            selected: true,
+        });
+        if let Some((id, blocked)) = existing(&library.db, &note.item_id)? {
+            book.duplicates += 1;
+            matches.insert(note.item_id.clone(), (id, blocked));
+        }
+        book.notes.push(NotePreview {
+            title: note.title.chars().take(120).collect(),
+            excerpt: note
+                .body
+                .chars()
+                .take(140)
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" "),
+            duplicate: matches.contains_key(&note.item_id),
+        });
+    }
+    for book in books.values_mut() {
+        let mut cur = book.key.as_str();
+        let mut labels = Vec::new();
+        while let Some((title, parent)) = folders.get(cur) {
+            ensure!(labels.len() < 128, msg("error.jex_cycle"));
+            labels.push(title.as_str());
+            cur = parent;
+        }
+        labels.reverse();
+        book.label = if labels.is_empty() {
+            msg("nav.inbox").to_string()
+        } else {
+            labels.join(crate::workspace::SEP)
+        };
+    }
+    ensure!(!books.is_empty(), msg("error.jex_empty"));
+    let mut books: Vec<_> = books.into_values().collect();
+    books.sort_by(|a, b| a.label.cmp(&b.label));
+    let Some(choice) = choose(Preview {
+        books,
+        update: false,
+        resources: resource_count,
+        missing,
+    }) else {
+        return Ok(msg("import.cancelled").into());
+    };
+    let selected: HashSet<_> = choice
+        .books
+        .iter()
+        .filter(|b| b.selected)
+        .map(|b| b.key.as_str())
+        .collect();
+    let total = notes.len();
+    notes.retain(|n| {
+        selected.contains(n.parent_id.as_str())
+            && matches
+                .get(&n.item_id)
+                .is_none_or(|(_, blocked)| choice.update && !blocked)
+    });
+    if notes.is_empty() {
+        return Ok(msg("jex.duplicate").into());
+    }
+    let mut needed = HashSet::new();
+    let mut used_folders = HashSet::new();
+    for note in &notes {
+        needed.insert(note.item_id.clone());
+        needed.extend(referenced_ids(&note.body));
+        let mut cur = note.parent_id.as_str();
+        while let Some((_, parent)) = folders.get(cur) {
+            if !used_folders.insert(cur.to_owned()) {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    folder_order.retain(|id| used_folders.contains(id));
+    folders.retain(|id, _| used_folders.contains(id));
+    if total != notes.len() {
+        let accepted: HashSet<_> = notes.iter().map(|n| n.item_id.as_str()).collect();
+        let mut digest = Sha256::new();
+        digest.update(batch.as_bytes());
+        for note in &notes {
+            digest.update(note.item_id.as_bytes());
+        }
+        batch = format!("{:x}", digest.finalize());
+        let mut tags = HashSet::new();
+        for item in staged_items.iter().filter(|i| i.kind == 6) {
+            let props: Value = serde_json::from_str(&item.props_json)?;
+            if props["note_id"]
+                .as_str()
+                .is_some_and(|id| accepted.contains(id))
+            {
+                tags.insert(item.item_id.clone());
+                if let Some(id) = props["tag_id"].as_str() {
+                    tags.insert(id.to_ascii_lowercase());
+                }
+            }
+        }
+        for item in &staged_items {
+            if item.kind == 4 && !needed.contains(&item.item_id) {
+                if let Some(asset) = &item.asset {
+                    fs::remove_file(root.join(asset))?;
+                }
+            }
+        }
+        staged_items.retain(|item| match item.kind {
+            1 => accepted.contains(item.item_id.as_str()),
+            2 => used_folders.contains(&item.item_id),
+            4 => needed.contains(&item.item_id),
+            5 | 6 => tags.contains(&item.item_id),
+            _ => false,
+        });
+        resource_count = staged_items.iter().filter(|i| i.kind == 4).count();
+        missing = staged_items
+            .iter()
+            .filter(|i| i.kind == 4 && i.asset.is_none())
+            .count();
+    }
+    if total != notes.len() || converted.is_some() {
+        fs::remove_file(&original)?;
+        let manifest = stage.path().join("import.json");
+        fs::write(
+            &manifest,
+            serde_json::to_vec(&serde_json::json!({"batch":batch,"notes":notes.len()}))?,
+        )?;
+        archive_rel = manifest
+            .strip_prefix(&root)?
+            .to_str()
+            .context(msg("error.attachment_path"))?
+            .to_owned();
+    }
     let tx = library
         .db
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
+    ensure!(
+        tx.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))? == db_version,
+        msg("import.changed")
+    );
     let already_exists_tx: bool = tx
         .query_row(
             "SELECT 1 FROM joplin_imports WHERE batch = ?",
@@ -279,7 +462,7 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
         .is_some();
     if already_exists_tx {
         tx.rollback()?;
-        return Ok("Этот архив Joplin уже импортирован.".into());
+        return Ok(msg("jex.duplicate").into());
     }
 
     tx.execute(
@@ -317,26 +500,41 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
             resolve_section(&tx, &batch, &note.parent_id, &folders, &mut sections)?
         };
         let display_title = if note.title.is_empty() {
-            "Без названия"
+            msg("jex.untitled")
         } else {
             note.title.as_str()
         };
         let created_at = note.created_at.unwrap_or(now);
         let updated_at = note.updated_at.unwrap_or(created_at);
-        tx.execute(
-            "INSERT INTO entries(section, kind, title, body, source, created_at, updated_at)
-             VALUES(?, ?, ?, ?, ?, ?, ?)",
-            params![
-                dest_section,
-                EntryKind::Joplin.as_db_str(),
-                display_title,
-                &note.body,
-                format!("joplin:{batch}:{}", note.item_id),
-                created_at,
-                updated_at
-            ],
-        )?;
-        let entry_id = tx.last_insert_rowid();
+        let source = format!("joplin:{batch}:{}", note.item_id);
+        let entry_id = if let Some(&(id, _)) = matches.get(&note.item_id) {
+            ensure!(
+                !tx.prepare("SELECT 1 FROM drafts WHERE slot=?")?
+                    .exists([format!("edit/{id}")])?,
+                msg("import.draft")
+            );
+            crate::workspace::snapshot(&tx, id, display_title, &note.body, true)?;
+            tx.execute(
+                "UPDATE entries SET title=?,body=?,source=?,updated_at=? WHERE id=?",
+                params![display_title, note.body, source, updated_at, id],
+            )?;
+            id
+        } else {
+            tx.execute(
+                "INSERT INTO entries(section, kind, title, body, source, created_at, updated_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    dest_section,
+                    EntryKind::Joplin.as_db_str(),
+                    display_title,
+                    note.body,
+                    source,
+                    created_at,
+                    updated_at
+                ],
+            )?;
+            tx.last_insert_rowid()
+        };
         tx.execute(
             "UPDATE joplin_items SET entry_id = ? WHERE batch = ? AND item = ?",
             params![entry_id, &batch, &note.item_id],
@@ -352,14 +550,22 @@ pub fn import(library: &mut Library, source: &Path) -> Result<String> {
     tx.commit()?;
     let _ = stage.keep();
 
-    let mut summary = format!(
-        "Блокноты: {}, заметки: {}, вложения: {}.",
-        folders.len(),
-        notes.len(),
-        resource_count.saturating_sub(missing)
+    let mut summary = msg_fmt(
+        "jex.result",
+        &[
+            ("folders", &folders.len().to_string()),
+            ("notes", &notes.len().to_string()),
+            (
+                "attachments",
+                &(resource_count.saturating_sub(missing)).to_string(),
+            ),
+        ],
     );
     if missing > 0 {
-        summary.push_str(&format!(" В архиве отсутствуют файлы вложений: {missing}."));
+        summary.push_str(&msg_fmt(
+            "jex.missing",
+            &[("missing", &missing.to_string())],
+        ));
     }
     Ok(summary)
 }
@@ -522,10 +728,7 @@ fn copy_and_hash(src: &Path, dst: &Path) -> Result<(String, u64)> {
             break;
         }
         total = total.saturating_add(n as u64);
-        ensure!(
-            total <= MAX_IMPORT_BYTES,
-            "Размер архива JEX превышает 512 МиБ"
-        );
+        ensure!(total <= MAX_IMPORT_BYTES, msg("error.jex_size"));
         output.write_all(&buf[..n])?;
         hasher.update(&buf[..n]);
     }
@@ -545,15 +748,15 @@ fn normalize_tar_path(path: &Path) -> Result<String> {
         match comp {
             Component::CurDir => {}
             Component::Normal(seg) => {
-                let s = seg.to_str().context("Имя файла в JEX не в UTF-8")?;
+                let s = seg.to_str().context(msg("error.jex_name"))?;
                 parts.push(s);
             }
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                bail!("Недопустимый путь или тип файла внутри JEX");
+                bail!(msg("error.jex_path"));
             }
         }
     }
-    ensure!(!parts.is_empty(), "Пустой путь в архиве JEX");
+    ensure!(!parts.is_empty(), msg("error.jex_empty_path"));
     Ok(parts.join("/"))
 }
 
@@ -622,7 +825,7 @@ fn parse_item(content: &str, expected: &str) -> Result<ParsedItem> {
         }
         lines.pop();
         let Some((key, value)) = last.split_once(':') else {
-            bail!("Некорректное поле записи {expected}");
+            bail!(msg_fmt("error.jex_field", &[("id", expected)]));
         };
         props.insert(
             key.trim().to_owned(),
@@ -637,13 +840,8 @@ fn parse_item(content: &str, expected: &str) -> Result<ParsedItem> {
         .get("type_")
         .and_then(Value::as_str)
         .and_then(|s| s.parse().ok())
-        .context(format!(
-            "Некорректный идентификатор или тип записи {expected}"
-        ))?;
-    ensure!(
-        id_ok,
-        "Некорректный идентификатор или тип записи {expected}"
-    );
+        .context(msg_fmt("error.jex_id", &[("id", expected)]))?;
+    ensure!(id_ok, msg_fmt("error.jex_id", &[("id", expected)]));
     if !lines.is_empty() {
         lines.pop();
     }
@@ -723,10 +921,7 @@ fn resolve_section(
     let mut seen = HashSet::new();
     let mut cur = start_id;
     while folders.contains_key(cur) && !sections.contains_key(cur) {
-        ensure!(
-            seen.insert(cur.to_owned()),
-            "Циклическая вложенность блокнотов Joplin"
-        );
+        ensure!(seen.insert(cur.to_owned()), msg("error.jex_cycle"));
         chain.push(cur.to_owned());
         cur = folders[cur].1.as_str();
     }
@@ -737,7 +932,28 @@ fn resolve_section(
             Some((_, pname)) => format!("{pname} › {title}"),
             None => title.clone(),
         };
-        let created = add_unique_section(tx, &label)?;
+        let existing: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT s.id,s.name FROM sections s JOIN joplin_items j ON j.section_id=s.id
+             WHERE j.kind=2 AND j.item=? ORDER BY j.rowid DESC LIMIT 1",
+                [&child],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let created = if let Some(section) = existing {
+            section
+        } else {
+            let created = add_unique_section(tx, &label)?;
+            crate::workspace::set_section(
+                tx,
+                created.0,
+                &crate::workspace::Section {
+                    parent: parent.map(|p| p.0),
+                    ..Default::default()
+                },
+            )?;
+            created
+        };
         tx.execute(
             "UPDATE joplin_items SET section_id = ? WHERE batch = ? AND item = ?",
             params![created.0, batch, &child],
@@ -763,6 +979,15 @@ fn parse_joplin_timestamp(props: &Map<String, Value>, key: &str) -> Option<i64> 
             num
         });
     }
+    if !raw.is_ascii() {
+        return None;
+    }
+    let normalized = if raw.len() == 17 && raw.ends_with('Z') {
+        format!("{}:00Z", &raw[..16])
+    } else {
+        raw.to_owned()
+    };
+    let raw = normalized.as_str();
     let bytes = raw.as_bytes();
     if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
@@ -1084,7 +1309,8 @@ mod tests {
         assert!(!html.contains(&format!(":/{upper_res}")));
 
         // Deleting the last Joplin note cleans both the preview file and the staged archive folder.
-        lib.delete_entries(&[entry_id])?;
+        lib.trash_entries(&[entry_id])?;
+        lib.purge_trash(&[entry_id])?;
         assert!(!preview_path.exists());
         assert_eq!(fs::read_dir(lib.root.join("files"))?.count(), 0);
         cleanup_html_previews(&lib.root);
