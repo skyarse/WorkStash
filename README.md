@@ -41,9 +41,9 @@ For desktop menu integration and automatic delta updates via `.zsync`, open the 
 - **Hot backups & export:** Create a consistent `.tar.gz` library backup via SQLite `VACUUM INTO` without closing the app (desktop keyring secrets are not included in backups), or export individual entries (`.md`, `.json`, `.csv`).
 - **Themes & languages:** Supports **System**, **Light**, and **Dark** themes and **System**, **English**, and **Russian** interface languages without restarting.
 
-## Testing the dev branch
+## Workspace, Notes, Vault & Desktop Integration
 
-Back up your library before testing. Opening it in this build upgrades the catalog to schema 8. Use a copy if you need to keep using the stable version. Back up the desktop keyring separately.
+When upgrading from `v0.1.0`, back up your library first: opening an older catalog upgrades it to schema 8. Back up the desktop keyring separately.
 
 - **Workspace** supports nested sections, colors and custom icons. Select a parent before creating a subsection. Drag a material or a selection onto a section to move it. Right-click a material to pin it or open a tab. Use **Links** to connect related materials. **Settings → Workspace → Apply workspace template** adds a starter tree for infrastructure, AI and automation. Existing materials stay in place.
 - **Notes** have visual and Markdown editing modes, text styles, checklists, editable tables, syntax-highlighted code and clipboard images. Use `Ctrl+S` to save and `F11` to focus on a material. Use `Esc` to return to the catalog. WorkStash keeps the last 20 saved text revisions per note or prompt. Pasted images are stored locally and embedded into Markdown exports as PNG data URLs. Viewer support for embedded images and inline styles varies.
@@ -54,7 +54,7 @@ Back up your library before testing. Opening it in this build upgrades the catal
 - **Bookmarks and code snippets** support HTTP(S) links and syntax highlighting. **Access cards** support a login, URL, expiration date, multiple named secrets and a password generator. Save generated values explicitly with **Save secret**. URLs, logins, field names and notes are searchable or visible in the library. Keep sensitive values in the secret fields.
 - **Settings** offers optional login startup, system tray and a desktop shortcut for quick jump while WorkStash is running. The shortcut requires the desktop GlobalShortcuts portal, which chooses the final binding (suggested `Ctrl+Alt+Space`). Closing the window keeps the app running only with an active tray. Use the tray menu to quit.
 
-### Daily work in dev
+### Daily work
 
 - **Home** shows recently used and pinned items, frequently used snippets, favorite prompts and access cards due within 14 days. Use **+ Add** for imports. `Ctrl+N` opens a separate quick note that saves to Inbox. Save or discard it before exiting.
 - **Organization** includes materials from subsections. Drag sections onto a parent or onto Inbox to return them to the top level. Use their context menu to change the order. Drag a material onto another to switch to manual order. Reorder open tabs by dragging them. WorkStash remembers tabs, collapsed sections and manual order per library. Toggle the side panels with `Ctrl+F1` and `Ctrl+F2`.
@@ -66,7 +66,7 @@ Back up your library before testing. Opening it in this build upgrades the catal
 - **KDE integration** in Settings installs optional application shortcuts discoverable through KRunner and a local file menu in Dolphin. Reinstall them if the AppImage moves. The selection shortcut reads the Wayland primary selection into an unsaved note. The desktop must support primary selection. Choose `Ctrl+K`, `Ctrl+J` or `Ctrl+G` for in-app quick jump. Desktop notifications use `notify-send` when enabled.
 - **Appearance** controls accent, text size, monospace text, compact spacing and a black background in dark mode. Module switches hide creation actions. Existing data remains accessible.
 
-### Libraries and private values in dev
+### Libraries and private values
 
 On first launch with no saved library path, WorkStash creates a library under `$XDG_DATA_HOME/workstash` (normally `~/.local/share/workstash`). Switching libraries opens a different collection. In Settings you can name libraries, inspect their size, copy a library to a new directory or restore a trusted archive there. Both operations preserve the original. Daily backups run while the app is open and unlocked. Keep space available for full archives. Copies on the same desktop can still refer to the same keyring entries.
 
