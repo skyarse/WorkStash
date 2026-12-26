@@ -33,7 +33,7 @@ yaml-rust = "0.4"
 percent-encoding = "2"
 csv = "1"
 base64 = "0.22"
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui_commonmark = "0.20"
 flate2 = "1.1"
 mundy = { version = "0.2.3", default-features = false, features = ["color-scheme", "callback", "async-io"] }
