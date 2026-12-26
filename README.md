@@ -51,7 +51,17 @@ For desktop menu integration and automatic delta updates via `.zsync`, open the 
 
 ## Workspace, Notes, Vault & Desktop Integration
 
-When upgrading from `v0.1.0`, back up your library first: opening an older catalog upgrades it to schema 8. Back up the desktop keyring separately.
+### Project workspace (unreleased, dev branch)
+
+**Back up before opening an existing library in dev.** Opening it upgrades the catalog to schema 9. To return to an earlier build, restore the pre-upgrade backup into a separate directory and open that copy in the earlier version. Keep a separate backup of your desktop keyring.
+
+- Open **Projects** to create a project from a template or start blank. In **Materials**, search by title and check entries. A material can belong to multiple projects. Unchecking it removes that link only. Linked equipment appears in the overview. **Tasks** supports priorities and optional dates. **Feed** shows the last 500 events. Choose home widgets in Settings and press F1 for help.
+- Set an owner/repository in the project overview. The **GitHub** tab reads up to 30 results per request, including builds, releases, code scanning alerts and links to artifacts. The browser handles downloads and may require sign-in. Use a read-only token for private repositories. Saving a token in the system keyring is optional. The 30-minute release and build check is opt-in per project. It compares the latest release and latest completed run with the previous check while the library is open and unlocked.
+- **Settings → Scheduled n8n snapshots** checks imported workflows on selected saved servers every 30 minutes by default. Choose an interval and the number of previous versions to keep (default 30). Lowering the limit prunes history on the next change. Compare a revision to the current snapshot to see renamed nodes, changed fields and rewired outputs. Tray checks require both tray mode and explicit permission, and skip libraries with a master password.
+- **Settings → Manage libraries** can schedule daily backups. WorkStash tests each new archive by restoring it in temporary storage and checking the database and referenced assets. Allow space for an extracted copy. Daily, weekly and monthly retention defaults are 7, 4 and 3. Periods can share one archive. Cleanup only covers automatic copies tracked by this installation for this library and folder. Manual and earlier untracked copies stay in place.
+- **Settings → KDE integration** can enable a KRunner provider. Try `ws docker`, `ws prompt`, `ws github`, `ws n8n` or `ws new`. Restart KRunner if needed. While the window is open and unlocked, other session apps can query titles over D-Bus. Access cards and entry bodies are excluded. Avoid secrets in titles, project fields and workflow JSON.
+
+### Organizing materials
 
 - **Workspace** supports nested sections, colors and custom icons. Select a parent before creating a subsection. Drag a material or a selection onto a section to move it. Right-click a material to pin it or open a tab. Use **Links** to connect related materials. **Settings → Workspace → Apply workspace template** adds a starter tree for infrastructure, AI and automation. Existing materials stay in place.
 - **Notes** have visual and Markdown editing modes, text styles, checklists, editable tables, syntax-highlighted code and clipboard images. Use `Ctrl+S` to save and `F11` to focus on a material. Use `Esc` to return to the catalog. WorkStash keeps the last 20 saved text revisions per note or prompt. Pasted images are stored locally and embedded into Markdown exports as PNG data URLs. Viewer support for embedded images and inline styles varies.

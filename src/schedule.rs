@@ -248,6 +248,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
                     p.servers.insert(profile.base_url.clone(), token.clone());
                 } else {
                     p.servers.remove(&profile.base_url);
+                    app.schedule.cancel();
                 }
                 app.schedule.last = None;
             }

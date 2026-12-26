@@ -29,6 +29,11 @@ pub fn migrate(db: &Connection) -> Result<()> {
     CREATE TABLE IF NOT EXISTS activity(
         id INTEGER PRIMARY KEY AUTOINCREMENT, created INTEGER NOT NULL,kind TEXT NOT NULL,
         project INTEGER REFERENCES projects(id) ON DELETE SET NULL,seen INTEGER DEFAULT 0);
+    CREATE TRIGGER IF NOT EXISTS project_changes AFTER UPDATE OF title,body,asset ON entries
+    WHEN OLD.title IS NOT NEW.title OR OLD.body IS NOT NEW.body OR OLD.asset IS NOT NEW.asset BEGIN
+        INSERT INTO activity(created,kind,project,seen)
+        SELECT unixepoch(),'pr.changed',project,1 FROM project_entries WHERE entry=NEW.id;
+    END;
     CREATE TRIGGER IF NOT EXISTS cap_activity AFTER INSERT ON activity BEGIN
         DELETE FROM activity WHERE id<=NEW.id-500;
     END;")?;
@@ -54,6 +59,7 @@ pub struct Project {
     pub archived: bool,
     linked: HashSet<i64>,
     tasks: Vec<Task>,
+    hosts: Vec<(i64, String)>,
 }
 #[derive(Default, Clone)]
 struct Task {
@@ -112,11 +118,23 @@ impl Board {
         let mut list=db.prepare("SELECT id,name,description,tech,link,repo,archived FROM projects ORDER BY archived,name COLLATE NOCASE")?.query_map([],|r|Ok(Project{id:r.get(0)?,name:r.get(1)?,description:r.get(2)?,tech:r.get(3)?,link:r.get(4)?,repo:r.get(5)?,archived:r.get(6)?,..Default::default()}))?.collect::<rusqlite::Result<Vec<_>>>()?;
         let index: std::collections::HashMap<_, _> =
             list.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
-        let mut stmt=db.prepare("SELECT project,entry FROM project_entries JOIN entries ON entry=entries.id WHERE trashed_at IS NULL")?;
-        for pair in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get(1)?)))? {
-            let (pid, e) = pair?;
+        let mut stmt=db.prepare("SELECT project,entry,title,
+               CASE WHEN json_valid(fields) THEN coalesce(json_extract(fields,'$.host'),'')!='' ELSE 0 END
+            FROM project_entries JOIN entries ON entry=entries.id WHERE trashed_at IS NULL ORDER BY title")?;
+        for pair in stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, bool>(3)?,
+            ))
+        })? {
+            let (pid, e, title, is_host) = pair?;
             if let Some(i) = index.get(&pid) {
                 list[*i].linked.insert(e);
+                if is_host {
+                    list[*i].hosts.push((e, title));
+                }
             }
         }
         let mut stmt=db.prepare("SELECT project,id,title,priority,due,done FROM project_tasks ORDER BY done,priority DESC,due='',due,id")?;
@@ -291,6 +309,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 for key in [
                     "pr.quick",
                     "pr.title",
+                    "GitHub",
                     "kind.prompt",
                     "kind.credential",
                     "kind.workflow",
@@ -460,6 +479,15 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                         ui.heading(&p.name);
                         ui.label(&p.description);
                         ui.weak(&p.tech);
+                        if !p.hosts.is_empty() && !app.desk.settings.disabled.contains("desk.hosts")
+                        {
+                            ui.strong(tr(lang, "desk.hosts"));
+                            for (id, title) in &p.hosts {
+                                if ui.link(title).clicked() {
+                                    jump = Some(*id);
+                                }
+                            }
+                        }
                         if let Ok(url) = web_url(&p.link) {
                             ui.hyperlink(url.as_str());
                         }
@@ -583,6 +611,7 @@ pub fn home(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     if let Some(id) = id {
+        board.show_archived = false;
         board.select(id);
     }
 }
@@ -590,10 +619,40 @@ pub fn home(app: &mut App, ui: &mut egui::Ui) {
 mod tests {
     use super::*;
     #[test]
+    fn all_project_tabs_render_in_a_compact_window() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let mut app = App::default();
+        app.load(d.path())?;
+        app.board.template = 1;
+        app.board.save(
+            app.library.as_mut().unwrap(),
+            &Project {
+                name: "Sample".into(),
+                repo: "owner/example".into(),
+                ..Default::default()
+            },
+        )?;
+        let ctx = egui::Context::default();
+        for tab in 0..5 {
+            app.board.tab = tab;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(740., 500.),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| app.show(ctx));
+            assert_eq!(app.board.tab, tab);
+        }
+        assert_eq!(app.board.list[0].tasks.len(), 3);
+        Ok(())
+    }
+    #[test]
     fn projects_share_materials_across_reopen() -> Result<()> {
         let d = tempfile::tempdir()?;
         let previous = Library::open(d.path())?;
-        previous.db.execute_batch("DROP TABLE project_entries;DROP TABLE project_tasks;DROP TABLE projects;DROP TABLE activity;PRAGMA user_version=8;")?;
+        previous.db.execute_batch("DROP TRIGGER project_changes;DROP TABLE sync_times;DROP TABLE project_entries;DROP TABLE project_tasks;DROP TABLE projects;DROP TABLE activity;PRAGMA user_version=8;")?;
         drop(previous);
         let mut lib = Library::open(d.path())?;
         lib.db.execute("INSERT INTO entries(section,title,kind,body,created_at,updated_at) VALUES(1,'sample','note','',1,1)",[])?;
@@ -609,6 +668,16 @@ mod tests {
             )?;
             b.change(&mut lib, Change::Link(entry, true))?;
         }
+        lib.db.execute(
+            "UPDATE entries SET body='new', fields=json_object('host','example.test') WHERE id=?",
+            [entry],
+        )?;
+        b.refresh(&lib.db)?;
+        assert_eq!(
+            b.history.iter().filter(|e| e.kind == "pr.changed").count(),
+            2
+        );
+        assert!(b.list.iter().all(|p| p.hosts.len() == 1));
         assert!(b
             .change(
                 &mut lib,

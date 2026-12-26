@@ -314,6 +314,24 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
 mod tests {
     use super::*;
     #[test]
+    fn test_restore_rejects_missing_referenced_asset() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let lib = Library::open(d.path())?;
+        lib.db.execute("INSERT INTO entries(section,title,kind,asset) VALUES(1,'sample','file','files/absent')",[])?;
+        let db = lib.root.join("catalog.sqlite3");
+        drop(lib);
+        let archive = d.path().join("broken.tar.gz");
+        let out =
+            flate2::write::GzEncoder::new(fs::File::create(&archive)?, flate2::Compression::fast());
+        let mut tar = tar::Builder::new(out);
+        tar.append_path_with_name(db, "WorkStash.library/catalog.sqlite3")?;
+        tar.into_inner()?.finish()?;
+        assert!(restore_temp(&archive, d.path()).is_err());
+        assert_eq!(fs::read_dir(d.path())?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn restore_creates_independent_copy_and_rejects_bad_archive() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let mut lib = Library::open(tmp.path())?;

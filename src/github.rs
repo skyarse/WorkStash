@@ -217,7 +217,11 @@ pub fn poll(
     notify: bool,
     ctx: &egui::Context,
 ) {
+    let is_open = board.open;
     let h = &mut board.github;
+    if !is_open && !h.token.is_empty() {
+        h.token = Default::default();
+    }
     if let Some((id, res)) = h
         .write
         .as_ref()
@@ -424,6 +428,41 @@ pub fn panel(h: &mut Hub, ui: &mut egui::Ui, lang: Lang, id: i64, repo: &str, a:
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn release_and_build_events_skip_baseline_and_repeats() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lib = Library::open(dir.path())?;
+        lib.db.execute("INSERT INTO projects(id,name,description,tech,link,repo) VALUES(1,'sample','','','','owner/example')",[])?;
+        let mut board = Board::default();
+        board.refresh(&lib.db)?;
+        let mut a = Account::default();
+        a.watches.insert(
+            1,
+            Watch {
+                repo: "owner/example".into(),
+                next: unix_now() + 60,
+                ..Default::default()
+            },
+        );
+        for n in [1, 1, 2, 2] {
+            let (tx, rx) = mpsc::channel();
+            tx.send(Update {
+                id: 1,
+                repo: "owner/example".into(),
+                result: Ok((n, (n, 1), true)),
+            })?;
+            board.github.poll = Some(rx);
+            poll(&mut board, &lib, &mut a, false, &egui::Context::default());
+        }
+        board.refresh(&lib.db)?;
+        assert_eq!(board.unread, 2);
+        let mut settings = crate::desk::Settings::default();
+        settings.github.insert(lib.root.clone(), a);
+        let restored: crate::desk::Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings)?)?;
+        assert_eq!(restored.github[&lib.root].watches[&1].release, Some(2));
+        Ok(())
+    }
     #[test]
     fn no_redirects_or_mixed_pull_requests() -> Result<()> {
         for repo in ["..//a", "a/b?x", "../x", "a/b/c"] {

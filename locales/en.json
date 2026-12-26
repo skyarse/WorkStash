@@ -655,9 +655,9 @@
   "help.pr.title": "Click Create project. Search Materials and check entries. Unchecking removes only the link. Tasks can have due dates and priorities.",
   "help.kind.prompt": "Add a prompt and enter text. Use the editor toolbar to insert a template.",
   "help.kind.credential": "Only enter secrets in protected credential fields. Titles, notes and project data are stored in plain text.",
-  "help.kind.workflow": "Choose Add → From n8n. Connect a server and choose workflows. Snapshots can contain sensitive data.",
+  "help.kind.workflow": "Choose Add → From n8n. Connect a server and choose workflows. Snapshots can contain sensitive data. For scheduled checks, remember the key and select the server in Settings → Scheduled n8n snapshots. Choose Compare in version history.",
   "help.popup.backup_heading": "Back up in Settings before updating. To restore, choose the archive and a separate folder.",
-  "help.desk.kde": "Configure desktop integration under KDE in WorkStash settings.",
+  "help.desk.kde": "Enable KRunner search in WorkStash Settings → KDE integration. Press Alt+Space and type ws docker to search or ws new to add a note.",
   "gh.commits": "Commits",
   "gh.branches": "Branches",
   "gh.releases": "Releases",
@@ -707,5 +707,7 @@
   "kr.enable": "Search titles via KRunner",
   "kr.about": "While the window is open and unlocked, desktop apps can search titles via D-Bus. Access cards are excluded. Try ws docker, ws n8n, ws prompt, ws github or ws new.",
   "kr.fail": "Could not connect KRunner",
-  "kr.restart": "Restart KRunner if search does not appear."
+  "kr.restart": "Restart KRunner if search does not appear.",
+  "pr.changed": "Linked material updated",
+  "help.GitHub": "Choose Projects → Overview → Edit. Enter owner/repository, save, then open GitHub. Click Builds or Releases. For private repositories expand GitHub access."
 }
