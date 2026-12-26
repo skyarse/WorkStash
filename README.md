@@ -51,9 +51,9 @@ For desktop menu integration and automatic delta updates via `.zsync`, open the 
 
 ## Workspace, Notes, Vault & Desktop Integration
 
-### Project workspace (unreleased, dev branch)
+### Project workspace (v0.3.0)
 
-**Back up before opening an existing library in dev.** Opening it upgrades the catalog to schema 9. To return to an earlier build, restore the pre-upgrade backup into a separate directory and open that copy in the earlier version. Keep a separate backup of your desktop keyring.
+**Back up before opening an existing library in v0.3.0.** Opening it upgrades the catalog to schema 9. To return to an earlier build, restore the pre-upgrade backup into a separate directory and open that copy in the earlier version. Keep a separate backup of your desktop keyring.
 
 - Open **Projects** to create a project from a template or start blank. In **Materials**, search by title and check entries. A material can belong to multiple projects. Unchecking it removes that link only. Linked equipment appears in the overview. **Tasks** supports priorities and optional dates. **Feed** shows the last 500 events. Choose home widgets in Settings and press F1 for help.
 - Set an owner/repository in the project overview. The **GitHub** tab reads up to 30 results per request, including builds, releases, code scanning alerts and links to artifacts. The browser handles downloads and may require sign-in. Use a read-only token for private repositories. Saving a token in the system keyring is optional. The 30-minute release and build check is opt-in per project. It compares the latest release and latest completed run with the previous check while the library is open and unlocked.

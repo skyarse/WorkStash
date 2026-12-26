@@ -1,6 +1,6 @@
 [package]
 name = "workstash"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "A local workspace for notes, prompts, workflows and project files"
 repository = "https://github.com/skyarse/WorkStash"
