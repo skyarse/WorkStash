@@ -279,6 +279,7 @@ pub fn gate(app: &mut App, ctx: &egui::Context) -> bool {
     true
 }
 fn lock(app: &mut App) {
+    app.board.github = Default::default();
     app.vault.key = None;
     if let Some(server) = &mut app.server {
         server.key = Default::default();

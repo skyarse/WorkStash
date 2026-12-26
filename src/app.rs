@@ -196,6 +196,7 @@ pub struct App {
     pub workspace: crate::workspace::Workspace,
     sidebar_width: f32,
     pub desk: crate::desk::Desk,
+    pub board: crate::projects::Board,
     pub manager: crate::collections::Manager,
     pub vault: crate::vault::Vault,
     pub sections: Vec<(i64, String)>,
@@ -263,6 +264,7 @@ impl Default for App {
             workspace: Default::default(),
             sidebar_width: 252.,
             desk: Default::default(),
+            board: Default::default(),
             manager: Default::default(),
             vault: Default::default(),
             sections: Vec::new(),
@@ -394,6 +396,7 @@ impl App {
             .collect();
         workspace.collapsed = self.desk.layout.collapsed.clone();
         self.pending_cleanup = !lib.pending_deletions()?.is_empty();
+        self.board = Default::default();
         self.flow = None;
         self.skill = None;
         self.changes = None;
@@ -439,6 +442,7 @@ impl App {
         self.query.clear();
         self.status.clear();
         self.refresh_desk();
+        self.board.dirty = true;
         Ok(())
     }
 
@@ -507,6 +511,7 @@ impl App {
         self.n8n_profiles = lib.n8n_profiles()?;
         self.imported_sources = lib.imported_sources()?;
         self.refresh_desk();
+        self.board.dirty = true;
         if let Some(active_tag) = &self.tag_filter {
             if !self
                 .tags
@@ -1743,6 +1748,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
         crate::kde::show(self, ctx);
+        crate::projects::show(self, ctx);
         crate::flow::window(self, ctx);
         crate::skills::window(self, ctx);
         crate::notebook::changes(self, ctx);

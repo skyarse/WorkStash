@@ -26,6 +26,8 @@ pub struct Layout {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub github: HashMap<PathBuf, crate::github::Account>,
+    pub hidden: HashSet<String>,
     pub jump_key: String,
     pub compact: bool,
     pub oled: bool,
@@ -166,6 +168,27 @@ impl App {
 }
 pub fn settings(app: &mut App, ui: &mut egui::Ui) {
     let lang = app.lang();
+    ui.collapsing(tr(lang, "pr.widgets"), |ui| {
+        let hidden = &mut app.desk.settings.hidden;
+        for key in [
+            "pr.title",
+            "desk.due",
+            "desk.pinned",
+            "nav.recent",
+            "desk.commands",
+            "desk.prompts",
+            "sort.updated",
+        ] {
+            let mut show = !hidden.contains(key);
+            if ui.checkbox(&mut show, tr(lang, key)).changed() {
+                if show {
+                    hidden.remove(key);
+                } else {
+                    hidden.insert(key.to_owned());
+                }
+            }
+        }
+    });
     ui.collapsing(tr(lang, "desk.look"), |ui| {
         let s = &mut app.desk.settings;
         ui.checkbox(&mut s.notifications, tr(lang, "desk.notifications"));
@@ -305,7 +328,8 @@ pub fn home(app: &mut App, ui: &mut egui::Ui) {
     let mut jump = None;
     let mut copy = None;
     egui::ScrollArea::vertical().id_salt("home").show(ui, |ui| {
-        if !app.desk.deadlines.is_empty() {
+        crate::projects::home(app, ui);
+        if !app.desk.settings.hidden.contains("desk.due") && !app.desk.deadlines.is_empty() {
             ui.strong(tr(lang, "desk.due"));
             for (id, date) in &app.desk.deadlines {
                 if let Some(i) = app.entry_index(*id) {
@@ -323,7 +347,7 @@ pub fn home(app: &mut App, ui: &mut egui::Ui) {
             crate::ui::organize::template(app, ui);
         }
         for (index, key) in [
-            "org.pin",
+            "desk.pinned",
             "nav.recent",
             "desk.commands",
             "desk.prompts",
@@ -332,12 +356,15 @@ pub fn home(app: &mut App, ui: &mut egui::Ui) {
         .into_iter()
         .enumerate()
         {
+            if app.desk.settings.hidden.contains(key) {
+                continue;
+            }
             let list = &app.desk.featured.as_ref().unwrap()[index];
             if list.is_empty() {
                 continue;
             }
             ui.add_space(7.);
-            ui.strong(tr(lang, if index == 0 { "desk.pinned" } else { key }));
+            ui.strong(tr(lang, key));
             for &i in list {
                 let e = &app.entries[i];
                 ui.horizontal(|ui| {

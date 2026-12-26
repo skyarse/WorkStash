@@ -17,7 +17,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 pub const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_IMPORT_FILES: usize = 10_000;
 pub const PREVIEW_LIMIT: usize = 64 * 1024;
@@ -1749,6 +1749,7 @@ fn migrate(db: &mut Connection, root: &Path, version: i32) -> Result<()> {
     )?;
     crate::workspace::migrate(&tx)?;
     crate::vault::migrate(&tx)?;
+    crate::projects::migrate(&tx)?;
     if version >= 5 {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         return Ok(tx.commit()?);
