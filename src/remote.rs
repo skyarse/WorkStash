@@ -279,21 +279,6 @@ pub fn parse_source_url(source: &str) -> Option<(String, Resource, String)> {
 pub fn diff_snapshots(kind: EntryKind, old_val: &Value, new_val: &Value) -> String {
     match kind {
         EntryKind::Workflow => {
-            let old_nodes: BTreeSet<&str> = old_val["nodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|n| n["name"].as_str())
-                .collect();
-            let new_nodes: BTreeSet<&str> = new_val["nodes"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|n| n["name"].as_str())
-                .collect();
-            let added_nodes: Vec<&str> = new_nodes.difference(&old_nodes).copied().collect();
-            let removed_nodes: Vec<&str> = old_nodes.difference(&new_nodes).copied().collect();
-
             let old_creds: BTreeSet<String> = extract_workflow_credentials(old_val)
                 .into_iter()
                 .map(|c| format!("{} ({})", c.name, c.cred_type))
@@ -311,25 +296,7 @@ pub fn diff_snapshots(kind: EntryKind, old_val: &Value, new_val: &Value) -> Stri
                 .map(String::as_str)
                 .collect();
 
-            let mut parts = Vec::new();
-            if !added_nodes.is_empty() {
-                parts.push(msg_fmt(
-                    "snapshot.nodes_added",
-                    &[
-                        ("count", &added_nodes.len().to_string()),
-                        ("nodes", &added_nodes.join(", ")),
-                    ],
-                ));
-            }
-            if !removed_nodes.is_empty() {
-                parts.push(msg_fmt(
-                    "snapshot.nodes_removed",
-                    &[
-                        ("count", &removed_nodes.len().to_string()),
-                        ("nodes", &removed_nodes.join(", ")),
-                    ],
-                ));
-            }
+            let mut parts = crate::node_diff::Changes::between(old_val, new_val).summary();
             if !added_creds.is_empty() {
                 parts.push(format!("+credentials: {}", added_creds.join(", ")));
             }

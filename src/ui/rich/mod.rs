@@ -60,14 +60,20 @@ impl Editor {
                 ui.checkbox(&mut self.split_view, tr(lang, "book.split"));
             }
             if ui
-                .add_enabled(!self.undo.is_empty(), egui::Button::new("↶"))
+                .add_enabled(
+                    !self.undo.is_empty(),
+                    egui::Button::new(tr(lang, "rich.undo")),
+                )
                 .on_hover_text(tr(lang, "rich.undo"))
                 .clicked()
             {
                 action = Some(Action::Undo);
             }
             if ui
-                .add_enabled(!self.redo.is_empty(), egui::Button::new("↷"))
+                .add_enabled(
+                    !self.redo.is_empty(),
+                    egui::Button::new(tr(lang, "rich.redo")),
+                )
                 .on_hover_text(tr(lang, "rich.redo"))
                 .clicked()
             {

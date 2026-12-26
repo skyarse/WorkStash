@@ -1,0 +1,255 @@
+use crate::{
+    app::{config_file, write_atomic, App},
+    desktop,
+    i18n::{msg, msg_fmt, tr},
+    library::{unix_now, Library},
+};
+use anyhow::{ensure, Context, Result};
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    fs, io,
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Policy {
+    daily: usize,
+    weekly: usize,
+    monthly: usize,
+}
+impl Default for Policy {
+    fn default() -> Self {
+        Self {
+            daily: 7,
+            weekly: 4,
+            monthly: 3,
+        }
+    }
+}
+#[derive(Serialize, Deserialize)]
+struct Receipt {
+    day: i64,
+    nonce: u64,
+    digest: [u8; 32],
+}
+impl Receipt {
+    fn path(&self, folder: &Path) -> PathBuf {
+        folder.join(format!(
+            "WorkStash-auto-{}-{:016x}.tar.gz",
+            self.day, self.nonce
+        ))
+    }
+}
+fn digest(path: &Path) -> Result<[u8; 32]> {
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        msg("error.archive_path")
+    );
+    let mut sha = Sha256::new();
+    io::copy(&mut fs::File::open(path)?, &mut sha)?;
+    Ok(sha.finalize().into())
+}
+fn verify(path: &Path, expected: Option<[u8; 32]>) -> Result<[u8; 32]> {
+    let hash = digest(path)?;
+    ensure!(expected.is_none_or(|h| h == hash), msg("bk.changed"));
+    let scratch = tempfile::tempdir()?;
+    crate::collections::restore_temp(path, scratch.path())?;
+    Ok(hash)
+}
+fn retained(records: &[Receipt], p: Policy) -> BTreeSet<i64> {
+    let mut weeks = BTreeSet::new();
+    let mut months = BTreeSet::new();
+    let mut keep = BTreeSet::new();
+    for (i, r) in records.iter().rev().enumerate() {
+        let Ok(date) = time::OffsetDateTime::from_unix_timestamp(r.day.saturating_mul(86400))
+        else {
+            keep.insert(r.day);
+            continue;
+        };
+        let (year, week, _) = date.to_iso_week_date();
+        let w = weeks.len() < p.weekly && weeks.insert((year, week));
+        let m = months.len() < p.monthly && months.insert((date.year(), date.month()));
+        if i < p.daily.max(1) || w || m {
+            keep.insert(r.day);
+        }
+    }
+    keep
+}
+fn process(
+    root: &Path,
+    folder: &Path,
+    p: Policy,
+    index: &Path,
+    day: i64,
+    check_only: bool,
+) -> Result<String> {
+    ensure!(
+        folder.is_dir() && !folder.canonicalize()?.starts_with(root),
+        msg("error.backup_location")
+    );
+    let mut records: Vec<Receipt> = if index.try_exists()? {
+        serde_json::from_slice(&fs::read(index)?)?
+    } else {
+        vec![]
+    };
+    records.sort_by_key(|r| r.day);
+    let path = if check_only
+        || records
+            .last()
+            .is_some_and(|r| r.day == day && r.path(folder).is_file())
+    {
+        let r = records.last().context(msg("bk.none"))?;
+        let path = r.path(folder);
+        verify(&path, Some(r.digest))?;
+        path
+    } else {
+        let mut r = Receipt {
+            day,
+            nonce: rand::random(),
+            digest: [0; 32],
+        };
+        let path = r.path(folder);
+        let lib = Library::open(root.parent().context(msg("error.folder"))?)?;
+        lib.write_archive(&path, false)?;
+        r.digest = verify(&path, None)?;
+        records.push(r);
+        records.sort_by_key(|r| r.day);
+        write_atomic(index, &serde_json::to_vec(&records)?)?;
+        let keep = retained(&records, p);
+        let mut saved = vec![];
+        for r in records {
+            let file = r.path(folder);
+            if keep.contains(&r.day) {
+                saved.push(r);
+                continue;
+            }
+            if !file.try_exists()? {
+                continue;
+            }
+            ensure!(digest(&file)? == r.digest, msg("bk.changed"));
+            fs::remove_file(file)?;
+        }
+        write_atomic(index, &serde_json::to_vec(&saved)?)?;
+        path
+    };
+    Ok(msg_fmt(
+        "bk.ok",
+        &[
+            (
+                "size",
+                &format!("{:.2}", path.metadata()?.len() as f64 / 1048576.),
+            ),
+            ("path", &path.display().to_string()),
+        ],
+    ))
+}
+pub fn start(app: &mut App, ctx: &egui::Context, check_only: bool) {
+    if app.export_job.is_some() || !app.flush_draft_now() {
+        return;
+    }
+    let Some(lib) = &app.library else { return };
+    let root = lib.root.clone();
+    let Some(folder) = app.desk.settings.backups.get(&root).cloned() else {
+        return;
+    };
+    let Some(config) = config_file() else {
+        app.status = msg("error.config").into();
+        return;
+    };
+    let id = Sha256::digest(serde_json::to_vec(&(&root, &folder)).unwrap_or_default());
+    let index = config.with_file_name(format!("backups-{id:x}.json"));
+    let policy = *app.desk.settings.retention.entry(root.clone()).or_default();
+    let notify = app.desk.settings.notifications;
+    let (tx, rx) = mpsc::channel();
+    app.export_job = Some(rx);
+    app.manager.managed = true;
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let result = process(
+            &root,
+            &folder,
+            policy,
+            &index,
+            unix_now() / 86400,
+            check_only,
+        );
+        let k = if result.is_err() {
+            "bk.error"
+        } else {
+            "bk.verified"
+        };
+        if let Some(parent) = root.parent() {
+            if let Ok(lib) = Library::open(parent) {
+                let _ = crate::projects::record(&lib.db, k, None);
+            }
+        }
+        if notify {
+            desktop::notify(msg(k));
+        }
+        let _ = tx.send(result.context(msg("bk.error")));
+        ctx.request_repaint();
+    });
+}
+pub fn options(app: &mut App, root: &Path, ui: &mut egui::Ui) {
+    let lang = app.lang();
+    let p = app.desk.settings.retention.entry(root.into()).or_default();
+    ui.weak(tr(lang, "bk.note"));
+    ui.add(egui::Slider::new(&mut p.daily, 1..=90).text(tr(lang, "bk.daily")));
+    ui.add(egui::Slider::new(&mut p.weekly, 0..=52).text(tr(lang, "bk.weekly")));
+    ui.add(egui::Slider::new(&mut p.monthly, 0..=36).text(tr(lang, "bk.monthly")));
+    if ui.button(tr(lang, "bk.test")).clicked() {
+        start(app, ui.ctx(), true);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn keeps_calendar_buckets() {
+        let records: Vec<_> = (20000..20130)
+            .map(|day| Receipt {
+                day,
+                nonce: day as u64,
+                digest: [0; 32],
+            })
+            .collect();
+        let kept = retained(&records, Policy::default());
+        assert!((20123..20130).all(|d| kept.contains(&d)));
+        assert!((9..=14).contains(&kept.len()));
+        assert!(!kept.contains(&20000));
+    }
+    #[test]
+    fn never_prune_manual_or_modified_copies() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = Library::open(tmp.path())?.root;
+        let f = tmp.path().join("auto");
+        fs::create_dir(&f)?;
+        let manual = f.join("WorkStash-auto-0-0000000000000000.tar.gz");
+        fs::write(&manual, "manual")?;
+        let p = Policy {
+            daily: 1,
+            weekly: 0,
+            monthly: 0,
+        };
+        let index = tmp.path().join("records");
+        let run = |day, check| process(&root, &f, p, &index, day, check);
+        run(1, false)?;
+        run(2, false)?;
+        run(2, true)?;
+        assert_eq!(fs::read_dir(&f)?.count(), 2);
+        let records: Vec<Receipt> = serde_json::from_slice(&fs::read(&index)?)?;
+        let file = records[0].path(&f);
+        let mut data = fs::read(&file)?;
+        data.pop();
+        fs::write(&file, data)?;
+        assert!(verify(&file, None).is_err());
+        assert!(run(2, true).is_err());
+        assert!(run(3, false).is_err());
+        assert!(file.exists() && manual.exists());
+        Ok(())
+    }
+}

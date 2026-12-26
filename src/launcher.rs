@@ -331,13 +331,25 @@ impl Launcher {
     }
 
     pub fn next(&mut self, wait: bool) -> Option<Action> {
+        let mut background = wait.then(crate::schedule::Tray::load).flatten();
         loop {
             if wait && (self.quit || self.tray.as_ref().is_none_or(|t| t.is_closed())) {
                 return None;
             }
             let command = if wait {
                 *self.wake.window.lock().unwrap() = None;
-                self.inbox.recv().ok()?
+                if let Some(bg) = &mut background {
+                    match self.inbox.recv_timeout(std::time::Duration::from_secs(60)) {
+                        Ok(a) => a,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                        Err(_) => {
+                            bg.tick();
+                            continue;
+                        }
+                    }
+                } else {
+                    self.inbox.recv().ok()?
+                }
             } else {
                 self.inbox.try_recv().ok()?
             };

@@ -160,7 +160,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     if s.id.is_some() {
                         match crate::notebook::diff(&s.original, &text) {
                             Ok(diff) => {
-                                app.changes = Some(diff.lines().map(String::from).collect())
+                                app.changes = Some(crate::notebook::Comparison::plain(diff))
                             }
                             Err(e) => s.error = e.to_string(),
                         }
