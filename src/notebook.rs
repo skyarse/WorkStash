@@ -26,14 +26,32 @@ pub fn workflow(lib: &Library, relative: &str) -> Result<String> {
     let data: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
     Ok(serde_json::to_string_pretty(&data)?)
 }
-pub fn compare(lib: &Library, id: i64, rev: i64, kind: EntryKind) -> Result<String> {
+pub struct Comparison {
+    nodes: Option<crate::node_diff::Changes>,
+    text: Vec<String>,
+}
+impl Comparison {
+    pub fn plain(diff: String) -> Self {
+        Self {
+            nodes: None,
+            text: diff.lines().map(String::from).collect(),
+        }
+    }
+}
+pub fn compare(lib: &Library, id: i64, rev: i64, kind: EntryKind) -> Result<Comparison> {
     if crate::workspace::versioned(kind) {
         let old: String = lib.db.query_row(
             "SELECT body FROM note_history WHERE entry=? AND id=?",
             [id, rev],
             |r| r.get(0),
         )?;
-        return diff(&old, &lib.full_entry_text(id)?.context(msg("error.entry"))?);
+        return Ok(Comparison {
+            nodes: None,
+            text: diff(&old, &lib.full_entry_text(id)?.context(msg("error.entry"))?)?
+                .lines()
+                .map(String::from)
+                .collect(),
+        });
     }
     let old: String = lib.db.query_row(
         "SELECT asset FROM entry_revisions WHERE entry_id=? AND id=?",
@@ -43,7 +61,13 @@ pub fn compare(lib: &Library, id: i64, rev: i64, kind: EntryKind) -> Result<Stri
     let new: String = lib
         .db
         .query_row("SELECT asset FROM entries WHERE id=?", [id], |r| r.get(0))?;
-    diff(&workflow(lib, &old)?, &workflow(lib, &new)?)
+    let (a, b) = (workflow(lib, &old)?, workflow(lib, &new)?);
+    let nodes =
+        crate::node_diff::Changes::between(&serde_json::from_str(&a)?, &serde_json::from_str(&b)?);
+    Ok(Comparison {
+        nodes: Some(nodes),
+        text: diff(&a, &b)?.lines().map(String::from).collect(),
+    })
 }
 pub fn changes(app: &mut App, ctx: &egui::Context) {
     let lang = app.lang();
@@ -53,6 +77,10 @@ pub fn changes(app: &mut App, ctx: &egui::Context) {
         .open(&mut open)
         .default_size([620., 440.])
         .show(ctx, |ui| {
+            if let Some(c) = &text.nodes {
+                c.panel(ui, lang);
+            }
+            let text = &text.text;
             ui.weak(tr(lang, "book.legend"));
             egui::ScrollArea::both().show_rows(
                 ui,

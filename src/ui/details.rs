@@ -670,7 +670,7 @@ fn show_revisions(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some((id, rev, kind)) = compare {
         match crate::notebook::compare(app.library.as_ref().unwrap(), id, rev, kind) {
-            Ok(text) => app.changes = Some(text.lines().map(String::from).collect()),
+            Ok(text) => app.changes = Some(text),
             Err(e) => app.status = e.to_string(),
         }
     }

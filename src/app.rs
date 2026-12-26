@@ -173,6 +173,7 @@ pub struct PromptFillState {
 }
 
 pub struct App {
+    pub schedule: crate::schedule::Worker,
     pub launcher: Option<std::rc::Rc<std::cell::RefCell<crate::launcher::Launcher>>>,
     pub launch_action: Option<crate::launcher::Action>,
     pub appearance: Option<appearance::Appearance>,
@@ -215,7 +216,7 @@ pub struct App {
     pub flow: Option<crate::flow::Flow>,
     pub skill: Option<crate::skills::Skill>,
     pub equipment: crate::equipment::Status,
-    pub changes: Option<Vec<String>>,
+    pub changes: Option<crate::notebook::Comparison>,
     pub markdown_cache: CommonMarkCache,
     pub query: String,
     pub section_name: String,
@@ -265,6 +266,7 @@ impl Default for App {
             sidebar_width: 252.,
             desk: Default::default(),
             board: Default::default(),
+            schedule: Default::default(),
             manager: Default::default(),
             vault: Default::default(),
             sections: Vec::new(),
@@ -397,6 +399,7 @@ impl App {
         workspace.collapsed = self.desk.layout.collapsed.clone();
         self.pending_cleanup = !lib.pending_deletions()?.is_empty();
         self.board = Default::default();
+        self.schedule = Default::default();
         self.flow = None;
         self.skill = None;
         self.changes = None;
@@ -952,7 +955,8 @@ impl App {
     }
 
     pub fn server_busy(&self) -> bool {
-        self.flow.as_ref().is_some_and(|f| f.busy())
+        self.schedule.busy()
+            || self.flow.as_ref().is_some_and(|f| f.busy())
             || self.server.as_ref().is_some_and(|s| s.job.is_some())
             || self.bulk_refresh_job.is_some()
             || self.secret_jobs.iter().any(|task| {
@@ -1500,6 +1504,7 @@ impl App {
                                     &s.title,
                                     &s.value,
                                 ) {
+                                    Ok((_, crate::library::SnapshotChange::Same)) => {}
                                     Ok(_) => {
                                         job.updated += 1;
                                         any_saved = true;
@@ -1657,17 +1662,22 @@ impl App {
                     &s.value,
                 );
                 match res {
+                    Ok((_, crate::library::SnapshotChange::Same)) => {
+                        self.status = msg("snapshot.same").into()
+                    }
                     Ok((_, diff)) => {
-                        if self.desk.settings.notifications && diff.is_some() {
+                        if self.desk.settings.notifications
+                            && matches!(diff, crate::library::SnapshotChange::Updated(_))
+                        {
                             desktop::notify(msg("flow.synced"));
                         }
                         let r = self.reload();
                         if r.is_ok() {
                             self.status = match diff {
-                                Some(d) => {
+                                crate::library::SnapshotChange::Updated(d) => {
                                     msg_fmt("status.updated", &[("title", &s.title), ("diff", &d)])
                                 }
-                                None => msg_fmt("status.saved", &[("title", &s.title)]),
+                                _ => msg_fmt("status.saved", &[("title", &s.title)]),
                             };
                         }
                         self.report(r);
@@ -1713,6 +1723,7 @@ impl App {
             self.poll_picker(ctx);
         }
         if crate::vault::gate(self, ctx) {
+            crate::schedule::finish(self);
             self.poll_secret_clipboard(ctx);
             self.poll_secret(ctx);
             self.poll_import();
@@ -1747,6 +1758,7 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.can_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        crate::schedule::poll(self, ctx);
         crate::kde::show(self, ctx);
         crate::projects::show(self, ctx);
         crate::flow::window(self, ctx);

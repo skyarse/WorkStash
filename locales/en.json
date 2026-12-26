@@ -681,5 +681,16 @@
   "gh.watch": "Check latest release and build every 30 minutes while library is open",
   "gh.download": "Open the link in your browser to download. GitHub sign-in may be required.",
   "gh.limit": "Up to 30 entries. Click the button again to refresh.",
-  "gh.empty": "No results on this page"
+  "gh.empty": "No results on this page",
+  "nd.add": "Added nodes",
+  "nd.remove": "Removed nodes",
+  "nd.edit": "Changed nodes and fields",
+  "nd.link": "Rewired outputs",
+  "sync.title": "Scheduled n8n snapshots",
+  "sync.hint": "Select saved servers. Only imported workflows are checked. Identical snapshots are skipped.",
+  "sync.keep": "Previous versions per workflow",
+  "sync.minutes": "Interval in minutes",
+  "sync.tray": "Continue in tray with window closed (only libraries without a master password)",
+  "sync.error": "n8n check failed. Check connectivity and the stored key.",
+  "sync.none": "Add a server via From n8n and remember its key first."
 }

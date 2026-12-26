@@ -12,6 +12,7 @@ use std::collections::HashSet;
 
 pub fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch("
+    CREATE TABLE IF NOT EXISTS sync_times(base TEXT PRIMARY KEY,checked INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS projects(
         id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE,
         description TEXT NOT NULL, tech TEXT NOT NULL, link TEXT NOT NULL, repo TEXT NOT NULL,
