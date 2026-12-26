@@ -26,6 +26,7 @@ pub struct Layout {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub runner: bool,
     pub schedules: HashMap<PathBuf, crate::schedule::Plan>,
     pub github: HashMap<PathBuf, crate::github::Account>,
     pub hidden: HashSet<String>,

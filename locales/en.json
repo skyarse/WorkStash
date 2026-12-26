@@ -702,5 +702,10 @@
   "bk.verified": "Automatic backup verified",
   "bk.ok": "Test restore passed · {size} MiB · {path}",
   "bk.error": "Backup or verification failed",
-  "bk.changed": "File changed. Cleanup stopped."
+  "bk.changed": "File changed. Cleanup stopped.",
+  "kr.new": "WorkStash · New note",
+  "kr.enable": "Search titles via KRunner",
+  "kr.about": "While the window is open and unlocked, desktop apps can search titles via D-Bus. Access cards are excluded. Try ws docker, ws n8n, ws prompt, ws github or ws new.",
+  "kr.fail": "Could not connect KRunner",
+  "kr.restart": "Restart KRunner if search does not appear."
 }

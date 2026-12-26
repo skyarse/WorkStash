@@ -279,6 +279,7 @@ pub fn gate(app: &mut App, ctx: &egui::Context) -> bool {
     true
 }
 fn lock(app: &mut App) {
+    app.runner = None;
     app.schedule.cancel();
     app.board.github = Default::default();
     app.vault.key = None;

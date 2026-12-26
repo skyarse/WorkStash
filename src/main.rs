@@ -21,6 +21,7 @@ mod panel;
 mod projects;
 mod prompt;
 mod remote;
+mod runner;
 mod schedule;
 mod skills;
 mod smart;

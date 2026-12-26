@@ -80,13 +80,13 @@ pub struct Board {
     pub unread: usize,
     selected: i64,
     tab: usize,
-    edit: Option<Project>,
+    pub edit: Option<Project>,
     task: Task,
     filter: String,
     template: usize,
     pub dirty: bool,
     error: String,
-    show_archived: bool,
+    pub show_archived: bool,
 }
 
 pub fn repo_valid(s: &str) -> bool {
@@ -174,7 +174,7 @@ impl Board {
         self.dirty = true;
         Ok(())
     }
-    fn select(&mut self, id: i64) {
+    pub fn select(&mut self, id: i64) {
         if self.selected != id {
             self.task = Task {
                 priority: 1,

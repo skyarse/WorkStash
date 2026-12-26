@@ -173,6 +173,8 @@ pub struct PromptFillState {
 }
 
 pub struct App {
+    pub runner: Option<crate::runner::Runner>,
+    pub runner_token: Option<String>,
     pub schedule: crate::schedule::Worker,
     pub launcher: Option<std::rc::Rc<std::cell::RefCell<crate::launcher::Launcher>>>,
     pub launch_action: Option<crate::launcher::Action>,
@@ -266,6 +268,8 @@ impl Default for App {
             sidebar_width: 252.,
             desk: Default::default(),
             board: Default::default(),
+            runner: None,
+            runner_token: None,
             schedule: Default::default(),
             manager: Default::default(),
             vault: Default::default(),
@@ -398,6 +402,7 @@ impl App {
             .collect();
         workspace.collapsed = self.desk.layout.collapsed.clone();
         self.pending_cleanup = !lib.pending_deletions()?.is_empty();
+        self.runner = None;
         self.board = Default::default();
         self.schedule = Default::default();
         self.flow = None;
@@ -1763,7 +1768,9 @@ impl App {
         }
         crate::schedule::poll(self, ctx);
         crate::kde::show(self, ctx);
+        let refresh_runner = self.board.dirty;
         crate::projects::show(self, ctx);
+        crate::runner::update(self, ctx, refresh_runner);
         crate::flow::window(self, ctx);
         crate::skills::window(self, ctx);
         crate::notebook::changes(self, ctx);
@@ -2104,6 +2111,9 @@ impl eframe::App for App {
             }
         }
         self.show(ctx);
+        if let Some(token) = self.runner_token.take() {
+            self.report(crate::launcher::activate(frame, token));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
