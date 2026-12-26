@@ -8,9 +8,17 @@ A local-first Linux desktop workspace for notes, reusable prompt templates, AI s
 
 ## Install & Update
 
-### Flatpak
+### Flatpak (Skyarse Apps)
 
-Download `WorkStash-<version>-x86_64.flatpak` and `SHA256SUMS` from a release that includes Flatpak bundles (or test builds from the `dev` branch in GitHub Actions):
+Recommended for automatic updates in Discover. Open [WorkStash.flatpakref](https://skyarse.github.io/flatpak-repo/WorkStash.flatpakref) (or add the [Skyarse Apps](https://skyarse.github.io/flatpak-repo/) repository) in Discover, or install from the terminal:
+
+```bash
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak remote-add --user --if-not-exists skyarse https://skyarse.github.io/flatpak-repo/Skyarse.flatpakrepo
+flatpak install --user skyarse io.github.skyarse.WorkStash//stable
+```
+
+Alternatively, download the standalone `WorkStash-<version>-x86_64.flatpak` bundle and `SHA256SUMS` from the [latest GitHub Release](https://github.com/skyarse/WorkStash/releases/latest):
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS
