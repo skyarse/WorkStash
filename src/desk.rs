@@ -38,6 +38,7 @@ pub struct Settings {
     pub disabled: HashSet<String>,
     pub names: HashMap<PathBuf, String>,
     pub layouts: HashMap<PathBuf, Layout>,
+    pub retention: HashMap<PathBuf, crate::backups::Policy>,
     pub backups: HashMap<PathBuf, PathBuf>,
     pub auto_lock: u32,
     pub notifications: bool,

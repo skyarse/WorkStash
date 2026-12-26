@@ -1581,6 +1581,9 @@ impl App {
                 self.status = msg("error.export_interrupted").into();
             }
         }
+        if self.export_job.is_none() && std::mem::take(&mut self.manager.managed) {
+            self.board.dirty = true;
+        }
     }
 
     fn poll_import(&mut self) {

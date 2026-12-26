@@ -11,13 +11,14 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::mpsc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 #[derive(Default)]
 pub struct Manager {
     pub transfer: Option<mpsc::Receiver<Result<Option<PathBuf>>>>,
-    pub checked: Option<Instant>,
+    pub checked: Option<i64>,
+    pub managed: bool,
     pub size: Option<u64>,
     pub measure: Option<mpsc::Receiver<Result<u64>>>,
 }
@@ -51,6 +52,9 @@ fn size(root: &Path) -> Result<u64> {
     Ok(total)
 }
 fn restore(archive: &Path, dest: &Path) -> Result<PathBuf> {
+    Ok(restore_temp(archive, dest)?.keep())
+}
+pub fn restore_temp(archive: &Path, dest: &Path) -> Result<tempfile::TempDir> {
     let stage = tempfile::Builder::new()
         .prefix("WorkStash-")
         .tempdir_in(dest)?;
@@ -88,6 +92,15 @@ fn restore(archive: &Path, dest: &Path) -> Result<PathBuf> {
         let count = io::copy(&mut e, &mut out)?;
         ensure!(count == e.size(), msg("error.archive_path"));
     }
+    // Finish gzip decoding to verify its CRC and footer after tar end markers.
+    let mut gz = tar.into_inner();
+    ensure!(
+        io::copy(
+            &mut std::io::Read::take(&mut gz, 1024 * 1024),
+            &mut io::sink()
+        )? < 1024 * 1024,
+        msg("error.archive_path")
+    );
     let file = stage.path().join("WorkStash.library/catalog.sqlite3");
     ensure!(
         file.is_file() && file.metadata()?.len() > 0,
@@ -104,8 +117,21 @@ fn restore(archive: &Path, dest: &Path) -> Result<PathBuf> {
         );
         lib.db.execute("DELETE FROM pending_secret_deletions", [])?;
         lib.entry_summaries()?;
+        let mut refs = lib.db.prepare(
+            "SELECT asset FROM entries WHERE asset IS NOT NULL
+            UNION SELECT asset FROM entry_revisions
+            UNION SELECT asset FROM joplin_items WHERE asset IS NOT NULL
+            UNION SELECT archive FROM joplin_imports",
+        )?;
+        for relative in refs.query_map([], |r| r.get::<_, String>(0))? {
+            let relative = relative?;
+            ensure!(
+                crate::library::asset_path(&lib.root, &relative)? == lib.root.join(relative),
+                msg("error.asset_path")
+            );
+        }
     }
-    Ok(stage.keep())
+    Ok(stage)
 }
 
 impl App {
@@ -189,25 +215,21 @@ impl App {
                 }
             }
         }
-        if let Some(folder) = self
+        if self
             .library
             .as_ref()
-            .and_then(|l| self.desk.settings.backups.get(&l.root))
+            .is_some_and(|l| self.desk.settings.backups.contains_key(&l.root))
         {
             ctx.request_repaint_after(Duration::from_secs(300));
+            let today = unix_now() / 86400;
             if self.export_job.is_none()
                 && self.import_job.is_none()
-                && self
-                    .manager
-                    .checked
-                    .is_none_or(|t| t.elapsed() > Duration::from_secs(299))
+                && !self.server_busy()
+                && self.manager.checked != Some(today)
+                && self.flush_draft_now()
             {
-                self.manager.checked = Some(Instant::now());
-                let file = folder.join(format!("WorkStash-{}.tar.gz", unix_now() / 86400));
-                if !file.exists() && self.flush_draft_now() {
-                    let r = self.start_backup_library(file, ctx);
-                    self.report(r);
-                }
+                self.manager.checked = Some(today);
+                crate::backups::start(self, ctx, false);
             }
         }
         false
@@ -277,6 +299,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
             }
             if let Some(p) = app.desk.settings.backups.get(&root) {
                 ui.label(p.display().to_string());
+                crate::backups::options(app, &root, ui);
                 if ui.button(tr(lang, "libs.stop")).clicked() {
                     app.desk.settings.backups.remove(&root);
                 }

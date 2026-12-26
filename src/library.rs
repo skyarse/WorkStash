@@ -408,6 +408,9 @@ impl Library {
     }
 
     pub fn backup_to_archive(&self, dest: &Path) -> Result<()> {
+        self.write_archive(dest, true)
+    }
+    pub fn write_archive(&self, dest: &Path, overwrite: bool) -> Result<()> {
         let parent = dest.parent().context(msg("error.destination"))?;
         ensure!(parent.is_dir(), msg("error.folder"));
         let parent_real = parent.canonicalize()?;
@@ -458,7 +461,11 @@ impl Library {
             gz.finish()?;
             tmp_archive.as_file().flush()?;
         }
-        tmp_archive.persist(dest)?;
+        if overwrite {
+            tmp_archive.persist(dest)?;
+        } else {
+            tmp_archive.persist_noclobber(dest)?;
+        }
         Ok(())
     }
 

@@ -1,5 +1,6 @@
 mod app;
 mod appearance;
+mod backups;
 mod catalog;
 mod collections;
 mod desk;

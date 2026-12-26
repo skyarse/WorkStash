@@ -692,5 +692,15 @@
   "sync.minutes": "Interval in minutes",
   "sync.tray": "Continue in tray with window closed (only libraries without a master password)",
   "sync.error": "n8n check failed. Check connectivity and the stored key.",
-  "sync.none": "Add a server via From n8n and remember its key first."
+  "sync.none": "Add a server via From n8n and remember its key first.",
+  "bk.daily": "Daily copies",
+  "bk.weekly": "Weekly copies",
+  "bk.monthly": "Monthly copies",
+  "bk.note": "Each new automatic backup is tested by restoring to a temporary directory. Cleanup only affects verified automatic backups of this library.",
+  "bk.test": "Verify latest automatic backup",
+  "bk.none": "No verified automatic backups yet",
+  "bk.verified": "Automatic backup verified",
+  "bk.ok": "Test restore passed · {size} MiB · {path}",
+  "bk.error": "Backup or verification failed",
+  "bk.changed": "File changed. Cleanup stopped."
 }
