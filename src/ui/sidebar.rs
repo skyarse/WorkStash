@@ -38,7 +38,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         }
     }
 
-    ui.add_space(12.);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button(tr(lang, "pr.title")).clicked() {
+            app.board.open = true;
+        }
+        if ui
+            .button(format!("{} {}", tr(lang, "pr.feed"), app.board.unread))
+            .clicked()
+        {
+            app.board.events = true;
+        }
+        if ui.button("?").on_hover_text(tr(lang, "pr.help")).clicked() {
+            app.board.help = true;
+        }
+    });
+    ui.add_space(6.);
     ui.horizontal(|ui| {
         ui.label(RichText::new(tr(lang, "nav.sections")).strong().weak());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

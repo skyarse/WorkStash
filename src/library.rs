@@ -17,15 +17,21 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 pub const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_IMPORT_FILES: usize = 10_000;
 pub const PREVIEW_LIMIT: usize = 64 * 1024;
 const WORKFLOW_JSON_LIMIT: u64 = 32 * 1024 * 1024;
-const MAX_WORKFLOW_REVISIONS: usize = 5;
+pub const MAX_WORKFLOW_REVISIONS: usize = 30;
 const MAX_TABLE_REVISIONS: usize = 3;
 
+pub enum SnapshotChange {
+    New,
+    Same,
+    Updated(String),
+}
 pub struct Library {
+    pub workflow_limit: usize,
     pub root: PathBuf,
     pub db: Connection,
 }
@@ -48,7 +54,11 @@ impl Library {
              PRAGMA synchronous = NORMAL;",
         )?;
         migrate(&mut db, &root, version)?;
-        Ok(Self { root, db })
+        Ok(Self {
+            root,
+            db,
+            workflow_limit: MAX_WORKFLOW_REVISIONS,
+        })
     }
 
     // Linux directory locks coordinate all library connections, including other processes.
@@ -388,7 +398,7 @@ impl Library {
         replace_workflow_credentials(&tx, entry_id, &creds)?;
         let tags = load_entry_tags(&tx, entry_id)?;
         upsert_fts_row(&tx, entry_id, &rev_title, &rev_body, &tags)?;
-        let pruned = prune_revisions_tx(&tx, entry_id, revision_limit(kind))?;
+        let pruned = prune_revisions_tx(&tx, entry_id, revision_limit(kind, self.workflow_limit))?;
         tx.commit()?;
 
         for asset in pruned {
@@ -398,6 +408,9 @@ impl Library {
     }
 
     pub fn backup_to_archive(&self, dest: &Path) -> Result<()> {
+        self.write_archive(dest, true)
+    }
+    pub fn write_archive(&self, dest: &Path, overwrite: bool) -> Result<()> {
         let parent = dest.parent().context(msg("error.destination"))?;
         ensure!(parent.is_dir(), msg("error.folder"));
         let parent_real = parent.canonicalize()?;
@@ -448,7 +461,11 @@ impl Library {
             gz.finish()?;
             tmp_archive.as_file().flush()?;
         }
-        tmp_archive.persist(dest)?;
+        if overwrite {
+            tmp_archive.persist(dest)?;
+        } else {
+            tmp_archive.persist_noclobber(dest)?;
+        }
         Ok(())
     }
 
@@ -1180,7 +1197,7 @@ impl Library {
         source: &str,
         title: &str,
         value: &Value,
-    ) -> Result<(i64, Option<String>)> {
+    ) -> Result<(i64, SnapshotChange)> {
         let _guard = self.asset_write_guard()?;
         let now = unix_now();
         let tx = self.db.transaction()?;
@@ -1207,7 +1224,7 @@ impl Library {
             .and_then(|f| serde_json::from_reader::<_, Value>(std::io::BufReader::new(f)).ok());
         if let Some((id, old_title, ..)) = &previous {
             if old_title == title && old_value.as_ref() == Some(value) {
-                return Ok((*id, Some(msg("snapshot.same").into())));
+                return Ok((*id, SnapshotChange::Same));
             }
         }
         let creds = if kind == EntryKind::Workflow {
@@ -1260,7 +1277,8 @@ impl Library {
                 "UPDATE entries SET title = ?, body = ?, asset = ?, updated_at = ? WHERE id = ?",
                 params![title, body, relative, now, existing_id],
             )?;
-            pruned_assets = prune_revisions_tx(&tx, *existing_id, revision_limit(kind))?;
+            pruned_assets =
+                prune_revisions_tx(&tx, *existing_id, revision_limit(kind, self.workflow_limit))?;
             *existing_id
         } else {
             tx.execute(
@@ -1281,7 +1299,10 @@ impl Library {
                 remove_owned_asset_dir(&self.root, &old_asset);
             }
         }
-        Ok((entry_id, diff_summary))
+        Ok((
+            entry_id,
+            diff_summary.map_or(SnapshotChange::New, SnapshotChange::Updated),
+        ))
     }
 
     pub fn n8n_profiles(&self) -> Result<Vec<N8nProfile>> {
@@ -1749,6 +1770,7 @@ fn migrate(db: &mut Connection, root: &Path, version: i32) -> Result<()> {
     )?;
     crate::workspace::migrate(&tx)?;
     crate::vault::migrate(&tx)?;
+    crate::projects::migrate(&tx)?;
     if version >= 5 {
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         return Ok(tx.commit()?);
@@ -2225,10 +2247,10 @@ fn collect_skill_files(root: &Path, dir: &Path, out: &mut Vec<String>, limit: us
     }
 }
 
-fn revision_limit(kind: EntryKind) -> usize {
+fn revision_limit(kind: EntryKind, keep: usize) -> usize {
     match kind {
         EntryKind::Table => MAX_TABLE_REVISIONS,
-        _ => MAX_WORKFLOW_REVISIONS,
+        _ => keep.clamp(1, 100),
     }
 }
 
@@ -2346,7 +2368,7 @@ mod tests {
             "Old",
             &serde_json::json!({"nodes":[{"name":"Trigger"}]}),
         )?;
-        assert!(diff0.is_none());
+        assert!(matches!(diff0, SnapshotChange::New));
         let first_asset = db.entry_summaries()?[0].asset.clone().unwrap();
 
         let (_, diff1) = db.snapshot(
@@ -2356,7 +2378,7 @@ mod tests {
             "New",
             &serde_json::json!({"nodes":[{"name":"Trigger"},{"name":"HTTP"}]}),
         )?;
-        assert!(diff1.unwrap().contains("+узлы (1): HTTP"));
+        assert!(matches!(diff1,SnapshotChange::Updated(t) if t.contains("+узлы (1): HTTP")));
         let entries = db.entry_summaries()?;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].title, "New");
@@ -2372,7 +2394,7 @@ mod tests {
         assert_eq!(db.entry_summaries()?[0].title, "Old");
 
         // Exceeding MAX_WORKFLOW_REVISIONS prunes oldest revision files cleanly.
-        for i in 0..7 {
+        for i in 0..MAX_WORKFLOW_REVISIONS + 2 {
             db.snapshot(
                 s,
                 EntryKind::Workflow,
@@ -2709,7 +2731,9 @@ mod tests {
             "Users",
             &serde_json::json!({"table":{"columns":[{"name":"id"},{"name":"email"}]},"rows":[{"id":1},{"id":2},{"id":3}]}),
         )?;
-        let tbl_diff = tbl_diff.unwrap();
+        let SnapshotChange::Updated(tbl_diff) = tbl_diff else {
+            panic!()
+        };
         assert!(tbl_diff.contains("+2"));
         assert!(tbl_diff.contains("+колонки: email"));
 
@@ -2748,14 +2772,15 @@ mod tests {
             "original",
             &serde_json::json!({"nodes":[]}),
         )?;
-        for _ in 0..6 {
-            lib.snapshot(
+        for i in 0..6 {
+            let (_, change) = lib.snapshot(
                 1,
                 EntryKind::Workflow,
                 "example",
                 "changed",
                 &serde_json::json!({"nodes":[{"name":"new"}]}),
             )?;
+            assert_eq!(matches!(change, SnapshotChange::Same), i > 0);
         }
         assert!(lib
             .entry_revisions(id)?

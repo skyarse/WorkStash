@@ -49,6 +49,7 @@ test -s "$build/app/files/share/app-info/xmls/$app.xml.gz"
     --device=dri \
     --filesystem=home \
     --filesystem=xdg-config/autostart:create \
+    --filesystem=xdg-data/krunner/dbusplugins:create \
     --filesystem=xdg-data/applications:create \
     --filesystem=xdg-data/kio/servicemenus:create \
     --talk-name=org.freedesktop.secrets \

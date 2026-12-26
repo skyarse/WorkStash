@@ -173,6 +173,9 @@ pub struct PromptFillState {
 }
 
 pub struct App {
+    pub runner: Option<crate::runner::Runner>,
+    pub runner_token: Option<String>,
+    pub schedule: crate::schedule::Worker,
     pub launcher: Option<std::rc::Rc<std::cell::RefCell<crate::launcher::Launcher>>>,
     pub launch_action: Option<crate::launcher::Action>,
     pub appearance: Option<appearance::Appearance>,
@@ -196,6 +199,7 @@ pub struct App {
     pub workspace: crate::workspace::Workspace,
     sidebar_width: f32,
     pub desk: crate::desk::Desk,
+    pub board: crate::projects::Board,
     pub manager: crate::collections::Manager,
     pub vault: crate::vault::Vault,
     pub sections: Vec<(i64, String)>,
@@ -214,7 +218,7 @@ pub struct App {
     pub flow: Option<crate::flow::Flow>,
     pub skill: Option<crate::skills::Skill>,
     pub equipment: crate::equipment::Status,
-    pub changes: Option<Vec<String>>,
+    pub changes: Option<crate::notebook::Comparison>,
     pub markdown_cache: CommonMarkCache,
     pub query: String,
     pub section_name: String,
@@ -263,6 +267,10 @@ impl Default for App {
             workspace: Default::default(),
             sidebar_width: 252.,
             desk: Default::default(),
+            board: Default::default(),
+            runner: None,
+            runner_token: None,
+            schedule: Default::default(),
             manager: Default::default(),
             vault: Default::default(),
             sections: Vec::new(),
@@ -394,6 +402,9 @@ impl App {
             .collect();
         workspace.collapsed = self.desk.layout.collapsed.clone();
         self.pending_cleanup = !lib.pending_deletions()?.is_empty();
+        self.runner = None;
+        self.board = Default::default();
+        self.schedule = Default::default();
         self.flow = None;
         self.skill = None;
         self.changes = None;
@@ -439,6 +450,7 @@ impl App {
         self.query.clear();
         self.status.clear();
         self.refresh_desk();
+        self.board.dirty = true;
         Ok(())
     }
 
@@ -507,6 +519,7 @@ impl App {
         self.n8n_profiles = lib.n8n_profiles()?;
         self.imported_sources = lib.imported_sources()?;
         self.refresh_desk();
+        self.board.dirty = true;
         if let Some(active_tag) = &self.tag_filter {
             if !self
                 .tags
@@ -947,7 +960,8 @@ impl App {
     }
 
     pub fn server_busy(&self) -> bool {
-        self.flow.as_ref().is_some_and(|f| f.busy())
+        self.schedule.busy()
+            || self.flow.as_ref().is_some_and(|f| f.busy())
             || self.server.as_ref().is_some_and(|s| s.job.is_some())
             || self.bulk_refresh_job.is_some()
             || self.secret_jobs.iter().any(|task| {
@@ -1495,6 +1509,7 @@ impl App {
                                     &s.title,
                                     &s.value,
                                 ) {
+                                    Ok((_, crate::library::SnapshotChange::Same)) => {}
                                     Ok(_) => {
                                         job.updated += 1;
                                         any_saved = true;
@@ -1570,6 +1585,9 @@ impl App {
                 self.export_job = None;
                 self.status = msg("error.export_interrupted").into();
             }
+        }
+        if self.export_job.is_none() && std::mem::take(&mut self.manager.managed) {
+            self.board.dirty = true;
         }
     }
 
@@ -1652,17 +1670,22 @@ impl App {
                     &s.value,
                 );
                 match res {
+                    Ok((_, crate::library::SnapshotChange::Same)) => {
+                        self.status = msg("snapshot.same").into()
+                    }
                     Ok((_, diff)) => {
-                        if self.desk.settings.notifications && diff.is_some() {
+                        if self.desk.settings.notifications
+                            && matches!(diff, crate::library::SnapshotChange::Updated(_))
+                        {
                             desktop::notify(msg("flow.synced"));
                         }
                         let r = self.reload();
                         if r.is_ok() {
                             self.status = match diff {
-                                Some(d) => {
+                                crate::library::SnapshotChange::Updated(d) => {
                                     msg_fmt("status.updated", &[("title", &s.title), ("diff", &d)])
                                 }
-                                None => msg_fmt("status.saved", &[("title", &s.title)]),
+                                _ => msg_fmt("status.saved", &[("title", &s.title)]),
                             };
                         }
                         self.report(r);
@@ -1708,6 +1731,7 @@ impl App {
             self.poll_picker(ctx);
         }
         if crate::vault::gate(self, ctx) {
+            crate::schedule::finish(self);
             self.poll_secret_clipboard(ctx);
             self.poll_secret(ctx);
             self.poll_import();
@@ -1742,7 +1766,11 @@ impl App {
         if ctx.input(|i| i.viewport().close_requested()) && !self.can_close() {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
         }
+        crate::schedule::poll(self, ctx);
         crate::kde::show(self, ctx);
+        let refresh_runner = self.board.dirty;
+        crate::projects::show(self, ctx);
+        crate::runner::update(self, ctx, refresh_runner);
         crate::flow::window(self, ctx);
         crate::skills::window(self, ctx);
         crate::notebook::changes(self, ctx);
@@ -2083,6 +2111,9 @@ impl eframe::App for App {
             }
         }
         self.show(ctx);
+        if let Some(token) = self.runner_token.take() {
+            self.report(crate::launcher::activate(frame, token));
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

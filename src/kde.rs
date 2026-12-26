@@ -104,6 +104,16 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
                 );
             }
         });
+        let mut runner=app.desk.settings.runner;
+        if ui.checkbox(&mut runner,tr(lang,"kr.enable")).changed(){
+            let plugin="[Desktop Entry]\nType=Service\nName=WorkStash\nIcon=io.github.skyarse.WorkStash\nX-KDE-PluginInfo-Name=workstash\nX-KDE-PluginInfo-EnabledByDefault=true\nX-Plasma-API=DBus\nX-Plasma-DBusRunner-Service=io.github.skyarse.WorkStash.Runner*\nX-Plasma-DBusRunner-Path=/runner\nX-Plasma-Runner-Match-Regex=^ws .+\nX-Plasma-Runner-Min-Letter-Count=4\nX-WorkStash-Action=true\n";
+            let result=crate::launcher::host_xdg_data_home().context(msg("error.config")).and_then(|root|apply_entries(&root,vec![("krunner/dbusplugins/workstash.desktop",plugin.into())],runner));
+            match result{
+                Ok(())=>{app.desk.settings.runner=runner;app.status=tr(lang,"kr.restart").into();ui.ctx().request_repaint();}
+                Err(e)=>app.status=e.to_string()
+            }
+        }
+        ui.weak(tr(lang,"kr.about"));
         ui.weak(tr(lang, "kde.about"));
         ui.horizontal_wrapped(|ui| {
             for (install, key) in [(true, "kde.add"), (false, "kde.remove")] {
@@ -143,7 +153,7 @@ pub enum Capture {
     },
 }
 impl Capture {
-    fn note() -> Self {
+    pub fn note() -> Self {
         Self::Note {
             title: String::new(),
             body: String::new(),

@@ -164,7 +164,7 @@ fn store_secret_blocking(token: &str, secret: &str) -> Result<()> {
     })
 }
 
-fn read_secret_blocking(token: &str) -> Result<Zeroizing<String>> {
+pub(crate) fn read_secret_blocking(token: &str) -> Result<Zeroizing<String>> {
     pollster::block_on(async {
         let keyring = oo7::Keyring::new().await.map_err(|e| {
             anyhow!(msg_fmt(
