@@ -51,10 +51,11 @@ For desktop menu integration and automatic delta updates via `.zsync`, open the 
 
 ## Workspace, Notes, Vault & Desktop Integration
 
-### Unreleased changes on `dev`
+### Backup and data integrity improvements (v0.3.1)
 
-**Before opening a library in this build, close older WorkStash windows and keep a verified backup.** Opening the library upgrades its catalog to schema 10. To go back to v0.3.0, use that version to restore the pre-upgrade archive in a separate directory. Keep a separate backup of your desktop keyring.
+**Before opening a library in v0.3.1, close older WorkStash windows and keep a verified backup.** Opening the library upgrades its catalog to schema 10. To go back to v0.3.0, use that version to restore the pre-upgrade archive in a separate directory. Keep a separate backup of your desktop keyring.
 
+- WorkStash tests a manual backup before replacing an existing archive. Use **Settings → Verify a backup…** to check a trusted archive without changing your open library. The test needs free space for an extracted copy and checks whether the archive can be restored.
 - If a library moves or disappears, reopen it before continuing. Automatic backups preserve the existing archives and retry after five minutes while the app is open and unlocked. Backup checks also require each imported skill to contain `SKILL.md`.
 - Copies and restores made through this build can read the original system passwords on the same desktop. Saving a password or n8n key in a copy creates a separate keyring entry. Deleting a copied card or profile leaves the original secret intact. Earlier copies and folders duplicated outside WorkStash may still share writable secrets. Use **Manage libraries** to make a fresh copy.
 - Each draft has one editor at a time. New notes and prompts share a draft. If another window changes an entry, use **Save as a new entry** to keep your edits separately. Closing a window preserves unrelated settings changed in other windows and waits for pending GitHub keyring operations.
@@ -62,14 +63,11 @@ For desktop menu integration and automatic delta updates via `.zsync`, open the 
 - Reimporting a Joplin or Markdown export offers to restore missing notes. Code examples keep their literal links. Use double quotes around tags with spaces or separators, such as `"Home Lab"`. Imported card URLs are searchable, including cards from earlier versions.
 - The CSV preview chooses one encoding for all rows. Use **UTF-8** or **Windows-1251** to override it. The preview reads up to 8 MiB of CSV and displays up to 10,000 rows, 1,024 columns and 250,000 cells. Larger files remain available for export.
 
-### Project workspace (v0.3.0)
-
-**Back up before opening an existing library in v0.3.0.** Opening it upgrades the catalog to schema 9. To return to an earlier build, restore the pre-upgrade backup into a separate directory and open that copy in the earlier version. Keep a separate backup of your desktop keyring.
+### Project workspace
 
 - Open **Projects** to create a project from a template or start blank. In **Materials**, search by title and check entries. A material can belong to multiple projects. Unchecking it removes that link only. Linked equipment appears in the overview. **Tasks** supports priorities and optional dates. **Feed** shows the last 500 events. Choose home widgets in Settings and press F1 for help.
 - Set an owner/repository in the project overview. The **GitHub** tab reads up to 30 results per request, including builds, releases, code scanning alerts and links to artifacts. The browser handles downloads and may require sign-in. Use a read-only token for private repositories. Saving a token in the system keyring is optional. The 30-minute release and build check is opt-in per project. It compares the latest release and latest completed run with the previous check while the library is open and unlocked.
 - **Settings → Scheduled n8n snapshots** checks imported workflows on selected saved servers every 30 minutes by default. Choose an interval and the number of previous versions to keep (default 30). Lowering the limit prunes history on the next change. Compare a revision to the current snapshot to see renamed nodes, changed fields and rewired outputs. Tray checks require both tray mode and explicit permission, and skip libraries with a master password.
-- **Manual backups (dev)** are test-restored before replacing an existing archive. Use **Settings → Verify a backup…** to check a trusted archive without changing your open library. The test needs free space for an extracted copy and checks recoverability, not the origin of the file.
 - **Settings → Manage libraries** can schedule daily backups. WorkStash tests each new archive by restoring it in temporary storage and checking the database and referenced assets. Allow space for an extracted copy. Daily, weekly and monthly retention defaults are 7, 4 and 3. Periods can share one archive. Cleanup only covers automatic copies tracked by this installation for this library and folder. Manual and earlier untracked copies stay in place.
 - **Settings → KDE integration** can enable a KRunner provider. Try `ws docker`, `ws prompt`, `ws github`, `ws n8n` or `ws new`. Restart KRunner if needed. While the window is open and unlocked, other session apps can query titles over D-Bus. Access cards and entry bodies are excluded. Avoid secrets in titles, project fields and workflow JSON.
 
