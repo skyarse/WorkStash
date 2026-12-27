@@ -461,7 +461,10 @@ impl Library {
             gz.finish()?;
             tmp_archive.as_file().flush()?;
         }
+        drop(guard);
         if overwrite {
+            // Keep the previous manual backup until the new archive passes a test restore.
+            crate::backups::test_restore(tmp_archive.path()).context(msg("bk.error"))?;
             tmp_archive.persist(dest)?;
         } else {
             tmp_archive.persist_noclobber(dest)?;

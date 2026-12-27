@@ -39,6 +39,7 @@ pub enum Picker {
     Html(i64),
     ExportSkill(i64),
     BackupLibrary,
+    VerifyBackup,
     ExportEntry { id: i64, default_name: String },
 }
 
@@ -65,6 +66,10 @@ pub fn choose_async(picker: Picker, ctx: egui::Context) -> mpsc::Receiver<Option
                 )
                 .pick_file(),
             Picker::ExportSkill(_) => dialog.set_title(msg("picker.skill")).pick_folder(),
+            Picker::VerifyBackup => dialog
+                .set_title(msg("bk.manual"))
+                .add_filter(msg("picker.tar_filter"), &["gz", "tgz"])
+                .pick_file(),
             Picker::BackupLibrary => dialog
                 .set_title(msg("picker.backup"))
                 .set_file_name("WorkStash-backup.tar.gz")

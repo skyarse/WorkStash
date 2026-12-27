@@ -1225,6 +1225,7 @@ impl App {
                     }
                     Picker::ExportSkill(entry_id) => self.start_export_skill(entry_id, path, ctx),
                     Picker::BackupLibrary => self.start_backup_library(path, ctx),
+                    Picker::VerifyBackup => self.start_verify_backup(path, ctx),
                     Picker::ExportEntry { id, .. } => self.start_export_entry(id, path, ctx, false),
                     Picker::Html(id) => self.start_export_entry(id, path, ctx, true),
                 };
@@ -1424,7 +1425,21 @@ impl App {
         Ok(())
     }
 
+    fn start_verify_backup(&mut self, path: PathBuf, ctx: &egui::Context) -> Result<()> {
+        ensure!(self.export_job.is_none(), msg("error.busy"));
+        let (tx, rx) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(crate::backups::check_manual(&path).context(msg("bk.error")));
+            ctx.request_repaint();
+        });
+        self.export_job = Some(rx);
+        self.status = msg("bk.checking").into();
+        Ok(())
+    }
+
     pub fn start_backup_library(&mut self, dest: PathBuf, ctx: &egui::Context) -> Result<()> {
+        self.try_flush_draft()?;
         ensure!(self.export_job.is_none(), msg("error.busy"));
         let lib = self.library.as_ref().context(msg("error.open_library"))?;
         let parent = lib

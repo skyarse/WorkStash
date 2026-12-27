@@ -55,9 +55,23 @@ fn digest(path: &Path) -> Result<[u8; 32]> {
 fn verify(path: &Path, expected: Option<[u8; 32]>) -> Result<[u8; 32]> {
     let hash = digest(path)?;
     ensure!(expected.is_none_or(|h| h == hash), msg("bk.changed"));
+    test_restore(path)?;
+    Ok(hash)
+}
+
+pub fn test_restore(path: &Path) -> Result<()> {
     let scratch = tempfile::tempdir()?;
     crate::collections::restore_temp(path, scratch.path())?;
-    Ok(hash)
+    Ok(())
+}
+
+pub fn check_manual(path: &Path) -> Result<String> {
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        msg("error.archive_path")
+    );
+    test_restore(path)?;
+    verified_message(path)
 }
 fn retained(records: &[Receipt], p: Policy) -> BTreeSet<i64> {
     let mut weeks = BTreeSet::new();
@@ -135,6 +149,10 @@ fn process(
         write_atomic(index, &serde_json::to_vec(&saved)?)?;
         path
     };
+    verified_message(&path)
+}
+
+fn verified_message(path: &Path) -> Result<String> {
     Ok(msg_fmt(
         "bk.ok",
         &[
@@ -208,6 +226,27 @@ pub fn options(app: &mut App, root: &Path, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_check_preserves_existing_backup_on_failed_restore() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let lib = Library::open(tmp.path())?;
+        let path = tmp.path().join("manual.tar.gz");
+        lib.backup_to_archive(&path)?;
+        let original = fs::read(&path)?;
+        check_manual(&path)?;
+
+        // The SQLite snapshot can be written, but restore must catch the orphaned reference.
+        lib.db
+            .execute_batch("PRAGMA foreign_keys = OFF; INSERT INTO pinned(entry) VALUES (999);")?;
+        assert!(lib.backup_to_archive(&path).is_err());
+        assert_eq!(fs::read(&path)?, original);
+        check_manual(&path)?;
+        fs::write(&path, &original[..original.len() - 1])?;
+        assert!(check_manual(&path).is_err());
+        assert_eq!(fs::read(&path)?, original[..original.len() - 1]);
+        Ok(())
+    }
+
     #[test]
     fn keeps_calendar_buckets() {
         let records: Vec<_> = (20000..20130)
