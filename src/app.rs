@@ -75,6 +75,7 @@ pub enum SecretTask {
 }
 
 pub struct BulkTarget {
+    pub token: String,
     pub section: i64,
     pub kind: Resource,
     pub remote_id: String,
@@ -83,6 +84,7 @@ pub struct BulkTarget {
 
 pub enum BulkUpdate {
     Item {
+        token: String,
         section: i64,
         title: String,
         result: Result<Snapshot>,
@@ -105,6 +107,7 @@ pub enum ServerReply {
 }
 
 pub struct ServerPanel {
+    pub expected: Option<String>,
     pub active_profile_id: Option<i64>,
     pub profile_name: String,
     pub base: String,
@@ -120,6 +123,7 @@ pub struct ServerPanel {
 impl Default for ServerPanel {
     fn default() -> Self {
         Self {
+            expected: None,
             active_profile_id: None,
             profile_name: String::new(),
             base: String::new(),
@@ -159,6 +163,7 @@ pub struct PickerJob {
 }
 
 pub struct QuickRefresh {
+    pub token: String,
     pub base: String,
     pub kind: Resource,
     pub remote_id: String,
@@ -325,7 +330,8 @@ impl App {
             lang_pref: LangPreference::load_default(),
             ..Self::default()
         };
-        app.desk.start();
+        let result = app.desk.start().context(msg("error.config"));
+        app.report(result);
         i18n::set_message_language(app.lang());
         if let Some(width) = config_file()
             .and_then(|p| fs::read_to_string(p.with_file_name("sidebar-width")).ok())
@@ -350,6 +356,7 @@ impl App {
     }
 
     pub fn load(&mut self, path: &Path) -> Result<()> {
+        ensure!(!self.board.github.writing(), msg("desktop.busy"));
         ensure!(!self.capture.pending(), msg("kde.pending"));
         ensure!(self.skill.is_none(), msg("skill.unfinished"));
         self.try_flush_draft()?;
@@ -365,9 +372,7 @@ impl App {
         if let Some(old_lib) = self.library.as_ref() {
             joplin::cleanup_html_previews(&old_lib.root);
         }
-        self.desk.layout.manual = self.sort == Sort::Manual;
-        self.desk
-            .save(self.library.as_ref().map(|l| &l.root), &self.workspace);
+        self.save_settings()?;
         self.desk.layout = self
             .desk
             .settings
@@ -471,6 +476,7 @@ impl App {
             self.import_job.is_none()
                 && self.export_job.is_none()
                 && self.secret_jobs.is_empty()
+                && !self.board.github.writing()
                 && !self.server_busy(),
             msg("error.wait_import")
         );
@@ -557,10 +563,9 @@ impl App {
         }
         ensure!(self.import_job.is_none(), msg("error.import_busy"));
         let lib = self.library.as_ref().context(msg("error.open_library"))?;
-        let parent = lib.root.parent().context(msg("error.library_folder"))?;
         self.status.clear();
         self.import_job = Some(ImportJob::launch(
-            parent.to_owned(),
+            lib.source.clone(),
             self.scope.section().unwrap_or(1),
             paths,
             notebook,
@@ -615,7 +620,9 @@ impl App {
         self.access = Default::default();
         self.secret = Zeroizing::new(String::new());
         self.load_selected_detail(id);
-        self.record_use(id);
+        if self.selected == Some(id) {
+            self.record_use(id);
+        }
     }
 
     pub fn navigate_to(&mut self, id: i64, scope: Scope, kind_filter: Option<EntryKind>) {
@@ -644,7 +651,9 @@ impl App {
         self.access = Default::default();
         self.secret = Zeroizing::new(String::new());
         self.load_selected_detail(id);
-        self.record_use(id);
+        if self.selected == Some(id) {
+            self.record_use(id);
+        }
     }
 
     pub fn navigate_back(&mut self) {
@@ -663,7 +672,9 @@ impl App {
                 self.access = Default::default();
                 self.secret = Zeroizing::new(String::new());
                 self.load_selected_detail(prev.id);
-                self.record_use(prev.id);
+                if self.selected == Some(prev.id) {
+                    self.record_use(prev.id);
+                }
                 return;
             }
         }
@@ -709,7 +720,11 @@ impl App {
                 self.preview_truncated = lib.is_preview_truncated(&detail.summary);
                 self.selected_detail = Some(detail);
             }
-            Ok(None) => {
+            result => {
+                if let Err(err) = result {
+                    self.status = format!("{err:#}");
+                }
+                self.table = None;
                 self.access = Default::default();
                 self.secret = Zeroizing::default();
                 self.selected = None;
@@ -717,9 +732,6 @@ impl App {
                 self.rendered_markdown.clear();
                 self.preview_truncated = false;
                 self.linked_workflows.clear();
-            }
-            Err(err) => {
-                self.status = format!("{err:#}");
             }
         }
     }
@@ -782,6 +794,9 @@ impl App {
             return;
         }
         self.open_draft(Draft {
+            origin: None,
+            lock: None,
+            conflict: false,
             fields: Default::default(),
             id: None,
             section: self.scope.section().unwrap_or(1),
@@ -796,8 +811,24 @@ impl App {
 
     pub fn open_draft(&mut self, mut draft: Draft) {
         let slot = library::draft_slot(draft.id, draft.kind);
-        match self.library.as_ref().unwrap().draft(&slot) {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|d| library::draft_slot(d.id, d.kind) == slot)
+        {
+            self.desk.home = false;
+            self.desk.hide_right = false;
+            self.panel = None;
+            return;
+        }
+        let lib = self.library.as_ref().unwrap();
+        match lib.lock_draft(&slot).and_then(|lock| {
+            draft.lock = Some(lock);
+            lib.draft(&slot)
+        }) {
             Ok(Some(saved)) => {
+                draft.conflict = draft.origin != saved.origin;
+                draft.origin = saved.origin;
                 draft.section = saved.section;
                 draft.kind = saved.kind;
                 draft.title = saved.title;
@@ -1069,7 +1100,16 @@ impl App {
             .cloned();
         if let Some(profile) = profile {
             if let Some(token) = profile.credential_token {
+                let Some(entry) = self
+                    .entries
+                    .iter()
+                    .find(|e| e.source.as_deref() == Some(source))
+                else {
+                    self.status = msg("error.snapshot_changed").into();
+                    return false;
+                };
                 let refresh = QuickRefresh {
+                    token: entry.token.clone(),
                     base,
                     kind,
                     remote_id,
@@ -1077,7 +1117,11 @@ impl App {
                 };
                 self.secret_jobs.push(SecretTask::QuickRefresh {
                     refresh,
-                    rx: desktop::read_secret_async(token, ctx.clone()),
+                    rx: desktop::read_secret_async(
+                        self.library.as_ref().unwrap().source.clone(),
+                        token,
+                        ctx.clone(),
+                    ),
                 });
                 self.status = msg("status.loading_key").into();
                 return true;
@@ -1113,6 +1157,7 @@ impl App {
                 let source = e.source.as_deref()?;
                 let (b, kind, remote_id) = remote::parse_source_url(source)?;
                 (b == norm_base).then(|| BulkTarget {
+                    token: e.token.clone(),
                     section: e.section,
                     kind,
                     remote_id,
@@ -1141,7 +1186,11 @@ impl App {
             self.secret_jobs.push(SecretTask::BulkRefresh {
                 base: norm_base,
                 targets,
-                rx: desktop::read_secret_async(token, ctx.clone()),
+                rx: desktop::read_secret_async(
+                    self.library.as_ref().unwrap().source.clone(),
+                    token,
+                    ctx.clone(),
+                ),
             });
             self.status = msg("status.loading_key").into();
         } else {
@@ -1170,6 +1219,7 @@ impl App {
             for target in targets {
                 let res = remote.download(target.kind, &target.remote_id);
                 let _ = tx.send(BulkUpdate::Item {
+                    token: target.token,
                     section: target.section,
                     title: target.title,
                     result: res,
@@ -1211,6 +1261,7 @@ impl App {
                                     .map(|()| {
                                         self.desk.settings.backups.insert(lib.root.clone(), folder);
                                         self.manager.checked = None;
+                                        self.manager.retry_at = None;
                                     })
                                     .map_err(Into::into)
                             }
@@ -1327,6 +1378,7 @@ impl App {
                 SecretTask::QuickRefresh { refresh, rx } => match rx.try_recv() {
                     Ok(Ok(value)) => {
                         let panel = self.server.insert(ServerPanel::default());
+                        panel.expected = Some(refresh.token);
                         panel.base = refresh.base;
                         panel.key = value;
                         panel.kind = refresh.kind;
@@ -1401,15 +1453,12 @@ impl App {
     ) -> Result<()> {
         ensure!(self.export_job.is_none(), msg("error.export_busy"));
         let lib = self.library.as_ref().context(msg("error.open_library"))?;
-        let parent = lib
-            .root
-            .parent()
-            .context(msg("error.library_folder"))?
-            .to_owned();
+        let source = lib.source.clone();
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
-            let res = Library::open(&parent)
+            let res = source
+                .reopen()
                 .and_then(|lib| lib.export_skill(entry_id, &target_parent))
                 .map(|dest| {
                     msg_fmt(
@@ -1442,15 +1491,12 @@ impl App {
         self.try_flush_draft()?;
         ensure!(self.export_job.is_none(), msg("error.busy"));
         let lib = self.library.as_ref().context(msg("error.open_library"))?;
-        let parent = lib
-            .root
-            .parent()
-            .context(msg("error.library_folder"))?
-            .to_owned();
+        let source = lib.source.clone();
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
-            let res = Library::open(&parent)
+            let res = source
+                .reopen()
                 .and_then(|lib| lib.backup_to_archive(&dest))
                 .map(|()| {
                     msg_fmt(
@@ -1475,15 +1521,12 @@ impl App {
     ) -> Result<()> {
         ensure!(self.export_job.is_none(), msg("error.busy"));
         let lib = self.library.as_ref().context(msg("error.open_library"))?;
-        let parent = lib
-            .root
-            .parent()
-            .context(msg("error.library_folder"))?
-            .to_owned();
+        let source = lib.source.clone();
         let (tx, rx) = mpsc::channel();
         let ctx_clone = ctx.clone();
         thread::spawn(move || {
-            let res = Library::open(&parent)
+            let res = source
+                .reopen()
                 .and_then(|lib| {
                     if html {
                         crate::notebook::export(&lib, entry_id, &dest)
@@ -1509,6 +1552,7 @@ impl App {
         loop {
             match job.updates.try_recv() {
                 Ok(BulkUpdate::Item {
+                    token,
                     section,
                     title,
                     result,
@@ -1517,13 +1561,7 @@ impl App {
                     match result {
                         Ok(s) => {
                             if let Some(lib) = self.library.as_mut() {
-                                match lib.snapshot(
-                                    section,
-                                    s.kind.entry_kind(),
-                                    &s.source,
-                                    &s.title,
-                                    &s.value,
-                                ) {
+                                match lib.apply_download(section, &s, Some(&token)) {
                                     Ok((_, crate::library::SnapshotChange::Same)) => {}
                                     Ok(_) => {
                                         job.updated += 1;
@@ -1586,24 +1624,19 @@ impl App {
         let Some(rx) = &self.export_job else {
             return;
         };
-        match rx.try_recv() {
-            Ok(Ok(msg)) => {
-                self.export_job = None;
-                self.status = msg;
-            }
-            Ok(Err(err)) => {
-                self.export_job = None;
-                self.status = format!("{err:#}");
-            }
-            Err(mpsc::TryRecvError::Empty) => {}
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.export_job = None;
-                self.status = msg("error.export_interrupted").into();
+                Err(anyhow::anyhow!(msg("error.export_interrupted")))
             }
-        }
-        if self.export_job.is_none() && std::mem::take(&mut self.manager.managed) {
+        };
+        self.export_job = None;
+        if self.manager.backup.is_some() {
+            self.manager.finish_backup(result.is_ok());
             self.board.dirty = true;
         }
+        self.status = result.unwrap_or_else(|err| format!("{err:#}"));
     }
 
     fn poll_import(&mut self) {
@@ -1666,7 +1699,12 @@ impl App {
                                 self.n8n_profiles = lib.n8n_profiles().unwrap_or_default();
                                 if !key.is_empty() {
                                     self.secret_jobs.push(SecretTask::SaveN8nProfile(
-                                        desktop::store_secret_async(token, key, ctx.clone()),
+                                        desktop::store_secret_async(
+                                            Some(lib.source.clone()),
+                                            token,
+                                            key,
+                                            ctx.clone(),
+                                        ),
                                     ));
                                 }
                             }
@@ -1677,12 +1715,10 @@ impl App {
             }
             Some(Ok(ServerReply::Downloaded(s))) => {
                 let dest = p.destination;
-                let res = self.library.as_mut().unwrap().snapshot(
+                let res = self.library.as_mut().unwrap().apply_download(
                     dest,
-                    s.kind.entry_kind(),
-                    &s.source,
-                    &s.title,
-                    &s.value,
+                    &s,
+                    p.expected.take().as_deref(),
                 );
                 match res {
                     Ok((_, crate::library::SnapshotChange::Same)) => {
@@ -1719,12 +1755,41 @@ impl App {
         }
     }
 
+    fn save_settings(&mut self) -> Result<()> {
+        self.desk.layout.manual = self.sort == Sort::Manual;
+        self.desk
+            .save(self.library.as_ref().map(|lib| &lib.root), &self.workspace)
+    }
+
+    fn poll_github_write(&mut self) {
+        if !self.board.github.writing() {
+            return;
+        }
+        let Some(lib) = self.library.as_ref() else {
+            return;
+        };
+        let account = self
+            .desk
+            .settings
+            .github
+            .entry(lib.root.clone())
+            .or_default();
+        let result = self.board.github.finish_write(account).and_then(|done| {
+            if done {
+                self.save_settings()?;
+            }
+            Ok(())
+        });
+        self.report(result);
+    }
+
     pub fn can_close(&mut self) -> bool {
         if self.capture.pending() {
             self.status = msg("kde.pending").into();
             return false;
         }
         if self.skill.is_some()
+            || self.board.github.writing()
             || self.manager.transfer.is_some()
             || self.import_job.is_some()
             || self.export_job.is_some()
@@ -1734,10 +1799,18 @@ impl App {
             self.status = msg("desktop.busy").into();
             return false;
         }
-        self.flush_draft_now()
+        if !self.flush_draft_now() {
+            return false;
+        }
+        if let Err(e) = self.save_settings() {
+            self.status = format!("{e:#}");
+            return false;
+        }
+        true
     }
 
     pub fn show(&mut self, ctx: &egui::Context) {
+        self.poll_github_write();
         if let Some(appearance) = &mut self.appearance {
             appearance.apply(ctx);
         }
@@ -2133,9 +2206,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.flush_draft_now();
-        self.desk.layout.manual = self.sort == Sort::Manual;
-        self.desk
-            .save(self.library.as_ref().map(|l| &l.root), &self.workspace);
+        if let Err(e) = self.save_settings() {
+            eprintln!("{e:#}");
+        }
         if let Some(path) = config_file() {
             let _ = write_atomic(
                 &path.with_file_name("sidebar-width"),
@@ -3012,6 +3085,128 @@ mod ui_tests {
         assert!(
             labels.iter().any(|(t, _)| t == "Копировать код"),
             "{labels:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn only_one_editor_can_own_a_draft_and_its_images() -> Result<()> {
+        let (dir, mut a) = test_app()?;
+        let mut b = App::default();
+        b.load(dir.path())?;
+        a.new_draft(EntryKind::Note);
+        let draft = a.draft.as_mut().unwrap();
+        draft.body = "in progress".into();
+        draft.dirty_since = Some(Instant::now());
+        assert!(a.flush_draft_now());
+        let lib = a.library.as_ref().unwrap();
+        lib.db.execute(
+            "INSERT INTO note_images(slot,data) VALUES('new/text',x'01')",
+            [],
+        )?;
+        b.new_draft(EntryKind::Prompt);
+        assert!(b.draft.is_none());
+        assert!(b
+            .library
+            .as_mut()
+            .unwrap()
+            .save_text(None, 1, EntryKind::Prompt, "other", "", &[])
+            .is_err());
+        assert_eq!(lib.draft("new/text")?.unwrap().body, "in progress");
+        assert!(lib
+            .db
+            .prepare("SELECT 1 FROM note_images WHERE slot='new/text'")?
+            .exists([])?);
+        drop(a);
+        b.new_draft(EntryKind::Prompt);
+        assert_eq!(b.draft.unwrap().body, "in progress");
+        Ok(())
+    }
+
+    #[test]
+    fn unreadable_entry_clears_previous_details_and_actions() -> Result<()> {
+        let (_d, mut app) = test_app()?;
+        let lib = app.library.as_mut().unwrap();
+        let x = lib.save_text(None, 1, EntryKind::Note, "saved", "one", &[])?;
+        let y = lib.save_text(None, 1, EntryKind::Note, "broken", "two", &[])?;
+        lib.db
+            .execute("UPDATE entries SET fields='{' WHERE id=?", [y])?;
+        app.reload()?;
+        app.select_entry(x, false);
+        assert_eq!(app.selected_detail.as_ref().unwrap().summary.id, x);
+        app.rendered_markdown = "stale".into();
+        app.select_entry(y, false);
+        assert!(app.selected.is_none() && app.selected_detail.is_none());
+        assert!(app.rendered_markdown.is_empty() && !app.status.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn daily_backup_retries_failed_jobs_and_ignores_manual_checks() -> Result<()> {
+        let (_d, mut app) = test_app()?;
+        use crate::collections::BackupJob;
+        let mut finish = |day: Option<i64>, success| {
+            let (tx, rx) = mpsc::channel();
+            app.export_job = Some(rx);
+            app.manager.backup = Some(day.map_or(BackupJob::Check, BackupJob::Daily));
+            tx.send(if success {
+                Ok("ok".into())
+            } else {
+                Err(anyhow::anyhow!("offline"))
+            })
+            .unwrap();
+            app.poll_export();
+            (app.manager.checked, app.manager.retry_at)
+        };
+        let (checked, retry) = finish(Some(20), false);
+        assert_eq!(checked, None);
+        assert!(retry.is_some_and(|t| t > Instant::now()));
+        assert_eq!(finish(None, true), (None, retry));
+        assert_eq!(finish(Some(20), true), (Some(20), None));
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_bulk_refresh_cannot_recreate_or_overwrite_a_replacement() -> Result<()> {
+        let (_d, mut app) = test_app()?;
+        let lib = app.library.as_mut().unwrap();
+        let source = "https://example.test/api/v1/workflows/abc";
+        let value = serde_json::json!({"nodes":[]});
+        let (id, _) = lib.snapshot(1, EntryKind::Workflow, source, "test", &value)?;
+        let token = lib.entry_detail(id)?.unwrap().summary.token;
+        lib.trash_entries(&[id])?;
+        lib.purge_trash(&[id])?;
+        let reply = || Snapshot {
+            kind: Resource::Workflow,
+            source: source.into(),
+            title: "late".into(),
+            value: value.clone(),
+        };
+        let (tx, rx) = mpsc::channel();
+        app.bulk_refresh_job = Some(BulkRefreshJob {
+            updates: rx,
+            done: 0,
+            total: 1,
+            updated: 0,
+            failed: 0,
+            errors: vec![],
+        });
+        tx.send(BulkUpdate::Item {
+            token: token.clone(),
+            section: 1,
+            title: "test".into(),
+            result: Ok(reply()),
+        })
+        .unwrap();
+        app.poll_bulk_refresh();
+        let lib = app.library.as_mut().unwrap();
+        assert!(lib.entry_summaries()?.is_empty());
+        let (replacement, _) =
+            lib.snapshot(1, EntryKind::Workflow, source, "replacement", &value)?;
+        assert!(lib.apply_download(1, &reply(), Some(&token)).is_err());
+        assert_eq!(
+            lib.entry_detail(replacement)?.unwrap().summary.title,
+            "replacement"
         );
         Ok(())
     }

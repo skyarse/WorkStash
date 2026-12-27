@@ -3,7 +3,7 @@ use crate::{
     i18n::{tr, tr_fmt, Lang},
     library::asset_path,
 };
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use eframe::egui;
 use serde_json::Value;
 use std::{
@@ -17,9 +17,55 @@ use std::{
 
 const PAGE: usize = 25;
 const MAX_PREVIEW_ROWS: usize = 10_000;
-const SNIFF_LIMIT: u64 = 64 * 1024;
+const SNIFF_LIMIT: usize = 64 * 1024;
+const MAX_COLUMNS: usize = 1024;
+const MAX_CELLS: usize = 250_000;
+const MAX_CSV_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SNAPSHOT_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Utf8,
+    Windows1251,
+}
+
+struct CsvPreview {
+    encoding: Encoding,
+    header: csv::ByteRecord,
+    rows: Vec<csv::ByteRecord>,
+}
+
+impl CsvPreview {
+    fn decode(&self) -> (Vec<String>, Vec<Vec<String>>) {
+        let decode = |record: &csv::ByteRecord| {
+            record
+                .iter()
+                .map(|bytes| match self.encoding {
+                    Encoding::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
+                    Encoding::Windows1251 => decode_cp1251(bytes),
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut headers = decode(&self.header);
+        let width = self
+            .rows
+            .iter()
+            .map(csv::ByteRecord::len)
+            .max()
+            .unwrap_or_default();
+        while headers.len() < width {
+            headers.push(msg_fmt(
+                "table.column",
+                &[("count", &(headers.len() + 1).to_string())],
+            ));
+        }
+        // egui ends each row explicitly. Missing trailing cells need no storage.
+        (headers, self.rows.iter().map(decode).collect())
+    }
+}
 
 pub struct Table {
+    csv: Option<CsvPreview>,
     headers: Vec<String>,
     rows: Vec<Vec<String>>,
     search_rows: Vec<String>,
@@ -71,29 +117,21 @@ impl TableState {
 impl Table {
     pub fn open(root: &Path, relative: &str) -> Result<Self> {
         let path = asset_path(root, relative)?;
-        let (headers, rows, truncated) = if path
+        let (headers, rows, truncated, csv) = if path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
         {
-            load_csv(&path)?
+            let (csv, truncated) = load_csv(&path)?;
+            let (headers, rows) = csv.decode();
+            (headers, rows, truncated, Some(csv))
         } else {
-            load_snapshot(&path)?
+            let (headers, rows, truncated) = load_snapshot(&path)?;
+            (headers, rows, truncated, None)
         };
-        let search_rows: Vec<String> = rows
-            .iter()
-            .map(|row| {
-                let mut joined = String::new();
-                for (i, cell) in row.iter().enumerate() {
-                    if i > 0 {
-                        joined.push('\0');
-                    }
-                    joined.push_str(&cell.to_lowercase());
-                }
-                joined
-            })
-            .collect();
+        let search_rows = Self::index(&rows);
         let filtered: Vec<usize> = (0..rows.len()).collect();
         Ok(Self {
+            csv,
             headers,
             rows,
             search_rows,
@@ -104,7 +142,34 @@ impl Table {
         })
     }
 
+    fn index(rows: &[Vec<String>]) -> Vec<String> {
+        rows.iter()
+            .map(|row| {
+                let mut joined = String::new();
+                for (i, cell) in row.iter().enumerate() {
+                    if i > 0 {
+                        joined.push('\0');
+                    }
+                    joined.push_str(&cell.to_lowercase());
+                }
+                joined
+            })
+            .collect()
+    }
+
+    fn set_encoding(&mut self, encoding: Encoding) {
+        let Some(csv) = &mut self.csv else { return };
+        if encoding == csv.encoding {
+            return;
+        }
+        csv.encoding = encoding;
+        (self.headers, self.rows) = csv.decode();
+        self.search_rows = Self::index(&self.rows);
+        self.set_filter(&self.filter.clone());
+    }
+
     pub fn set_filter(&mut self, query: &str) {
+        query.clone_into(&mut self.filter);
         let trimmed = query.trim();
         let needle = trimmed.to_lowercase();
         self.filtered.clear();
@@ -123,6 +188,15 @@ impl Table {
     /// Render the table viewer. Returns `Some(cell_text)` when the user clicks a cell to copy.
     pub fn show(&mut self, ui: &mut egui::Ui, lang: Lang) -> Option<String> {
         let mut copied = None;
+        if let Some(csv) = &self.csv {
+            let mut encoding = csv.encoding;
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr(lang, "table.encoding"));
+                ui.selectable_value(&mut encoding, Encoding::Utf8, "UTF-8");
+                ui.selectable_value(&mut encoding, Encoding::Windows1251, "Windows-1251");
+            });
+            self.set_encoding(encoding);
+        }
         ui.horizontal(|ui| {
             let edit = ui.add_sized(
                 [(ui.available_width() - 34.).max(80.), 28.],
@@ -169,13 +243,9 @@ impl Table {
             }
             if self.truncated {
                 ui.label(
-                    egui::RichText::new(tr_fmt(
-                        lang,
-                        "table.truncated",
-                        &[("limit", &MAX_PREVIEW_ROWS.to_string())],
-                    ))
-                    .small()
-                    .weak(),
+                    egui::RichText::new(tr(lang, "table.truncated"))
+                        .small()
+                        .weak(),
                 );
             }
             if self.page > 0 || has_next {
@@ -225,12 +295,8 @@ impl Table {
     }
 }
 
-fn detect_csv_delimiter(path: &Path) -> Result<u8> {
-    let mut sample = Vec::new();
-    fs::File::open(path)?
-        .take(SNIFF_LIMIT)
-        .read_to_end(&mut sample)?;
-    let bytes = sample.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&sample);
+fn detect_csv_delimiter(sample: &[u8]) -> u8 {
+    let bytes = sample.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(sample);
     // Stop at the first newline outside quotes so multiline quoted headers are counted accurately.
     let mut end = bytes.len();
     let mut in_quotes = false;
@@ -275,13 +341,10 @@ fn detect_csv_delimiter(path: &Path) -> Result<u8> {
             best = (candidate, count);
         }
     }
-    Ok(best.0)
+    best.0
 }
 
-fn decode_utf8_or_cp1251(bytes: &[u8]) -> String {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_owned();
-    }
+fn decode_cp1251(bytes: &[u8]) -> String {
     const CP1251_HIGH: [char; 128] = [
         '\u{0402}', '\u{0403}', '\u{201A}', '\u{0453}', '\u{201E}', '\u{2026}', '\u{2020}',
         '\u{2021}', '\u{20AC}', '\u{2030}', '\u{0409}', '\u{2039}', '\u{040A}', '\u{040C}',
@@ -308,53 +371,78 @@ fn decode_utf8_or_cp1251(bytes: &[u8]) -> String {
     out
 }
 
-fn load_csv(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>, bool)> {
-    let delimiter = detect_csv_delimiter(path)?;
+fn load_csv(path: &Path) -> Result<(CsvPreview, bool)> {
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_CSV_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    let delimiter = detect_csv_delimiter(&bytes[..bytes.len().min(SNIFF_LIMIT)]);
+    // Bound the parser's offset array even for a single record made only of delimiters.
+    let limit = bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == delimiter)
+        .nth(MAX_CELLS)
+        .map_or(MAX_CSV_BYTES, |(pos, _)| pos.min(MAX_CSV_BYTES));
+    let limited = bytes.len() > limit;
+    bytes.truncate(limit);
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
         .flexible(true)
-        .from_path(path)?;
-    let mut headers: Vec<String> = reader
-        .byte_headers()?
-        .iter()
-        .map(decode_utf8_or_cp1251)
-        .collect();
-    if let Some(first) = headers.first_mut() {
-        if let Some(stripped) = first.strip_prefix('\u{feff}') {
-            *first = stripped.to_owned();
-        }
-    }
+        .from_reader(bytes.as_slice());
+    let header = reader.byte_headers()?.clone();
+    ensure!(
+        header.len() <= MAX_COLUMNS && (!limited || reader.position().byte() < limit as u64),
+        msg("table.limit")
+    );
+    let mut cells = header.len();
     let mut rows = Vec::new();
-    let mut truncated = false;
-    for record in reader.byte_records() {
-        let rec = record?;
-        if rows.len() >= MAX_PREVIEW_ROWS {
+    let mut truncated = limited;
+    let valid_utf8 =
+        |rec: &csv::ByteRecord| rec.iter().all(|cell| std::str::from_utf8(cell).is_ok());
+    let mut utf8 = valid_utf8(&header);
+    let mut record = csv::ByteRecord::new();
+    while reader.read_byte_record(&mut record)? {
+        cells += record.len();
+        if rows.len() >= MAX_PREVIEW_ROWS
+            || cells > MAX_CELLS
+            || record.len() > MAX_COLUMNS
+            || (limited && reader.position().byte() >= limit as u64)
+        {
             truncated = true;
             break;
         }
-        let row: Vec<String> = rec.iter().map(decode_utf8_or_cp1251).collect();
-        while headers.len() < row.len() {
-            headers.push(msg_fmt(
-                "table.column",
-                &[("count", &(headers.len() + 1).to_string())],
-            ));
-        }
-        rows.push(row);
+        utf8 &= valid_utf8(&record);
+        rows.push(std::mem::take(&mut record));
     }
-    let width = headers.len();
-    for row in &mut rows {
-        row.resize(width, String::new());
-    }
-    Ok((headers, rows, truncated))
+    let encoding = if utf8 {
+        Encoding::Utf8
+    } else {
+        Encoding::Windows1251
+    };
+    Ok((
+        CsvPreview {
+            header,
+            rows,
+            encoding,
+        },
+        truncated,
+    ))
 }
 
 fn load_snapshot(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>, bool)> {
-    let mut snapshot: Value = serde_json::from_reader(BufReader::new(fs::File::open(path)?))?;
+    let file = fs::File::open(path)?;
+    ensure!(
+        file.metadata()?.len() <= MAX_SNAPSHOT_BYTES,
+        msg("table.limit")
+    );
+    let mut snapshot: Value =
+        serde_json::from_reader(BufReader::new(file.take(MAX_SNAPSHOT_BYTES)))?;
     let raw_rows = snapshot["rows"]
         .as_array_mut()
         .context(msg("error.no_rows"))?;
     let mut raw_rows = std::mem::take(raw_rows);
-    let truncated = raw_rows.len() > MAX_PREVIEW_ROWS;
+    let mut truncated = raw_rows.len() > MAX_PREVIEW_ROWS;
     raw_rows.truncate(MAX_PREVIEW_ROWS);
 
     let mut seen = HashSet::new();
@@ -370,9 +458,14 @@ fn load_snapshot(path: &Path) -> Result<(Vec<String>, Vec<Vec<String>>, bool)> {
     let headers: Vec<String> = fields
         .chain(keys)
         .filter(|k| seen.insert(*k))
+        .take(MAX_COLUMNS + 1)
         .map(str::to_owned)
         .collect();
 
+    ensure!(headers.len() <= MAX_COLUMNS, msg("table.limit"));
+    let row_limit = MAX_CELLS / headers.len().max(1);
+    truncated |= raw_rows.len() > row_limit;
+    raw_rows.truncate(row_limit);
     let rows: Vec<Vec<String>> = raw_rows
         .into_iter()
         .map(|row| {
@@ -450,6 +543,52 @@ mod tests {
         assert_eq!(table.rows[0], ["Привет", "MSK", "EXTRA"]);
         table.set_filter("привет");
         assert_eq!(table.filtered, vec![0]);
+        Ok(())
+    }
+
+    #[test]
+    fn csv_uses_one_encoding_for_the_preview_and_can_switch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let lib = Library::open(dir.path())?;
+        let file = lib.root.join("files/test.csv");
+        fs::write(&file, b"key,\xd0\xb0\n1,\xd2\xe5\xf1\xf2\n2,\xd0\xb0\n")?;
+        let mut table = Table::open(&lib.root, "files/test.csv")?;
+        assert_eq!(table.headers[1], "Р°");
+        assert_eq!(table.rows[0][1], "Тест");
+        assert_eq!(table.rows[1][1], "Р°");
+        table.set_filter("Р°");
+        assert_eq!(table.filtered, [1]);
+        table.set_encoding(Encoding::Utf8);
+        assert_eq!(table.rows[1][1], "а");
+        assert!(table.filtered.is_empty());
+        table.set_encoding(Encoding::Windows1251);
+        assert_eq!(table.filtered, [1]);
+        Ok(())
+    }
+    #[test]
+    fn wide_records_do_not_pad_narrow_rows_or_exceed_the_preview_budget() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("table.csv");
+        fs::write(
+            &file,
+            format!("key,value\n{}\n{}", ",".repeat(999), "1,2\n".repeat(999)),
+        )?;
+        let (data, truncated) = load_csv(&file)?;
+        let (headers, rows) = data.decode();
+        assert!(!truncated);
+        assert_eq!(headers.len(), 1000);
+        assert_eq!(rows.iter().map(Vec::len).sum::<usize>(), 2998);
+        fs::write(&file, format!("a,b\n1,2\n{}", ",".repeat(MAX_COLUMNS)))?;
+        let (data, truncated) = load_csv(&file)?;
+        assert!(truncated);
+        assert_eq!(data.rows.len(), 1);
+        let columns = (0..1000)
+            .map(|k| serde_json::json!({"name":k.to_string()}))
+            .collect::<Vec<_>>();
+        let value = serde_json::json!({"table":{"columns":columns},"rows":vec![serde_json::json!({});1000]});
+        fs::write(&file, value.to_string())?;
+        let (headers, rows, truncated) = load_snapshot(&file)?;
+        assert!(truncated && headers.len() * rows.len() <= MAX_CELLS);
         Ok(())
     }
 }

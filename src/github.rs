@@ -38,6 +38,40 @@ pub struct Hub {
     error: String,
     poll: Option<Receiver<Update>>,
 }
+impl Hub {
+    pub fn writing(&self) -> bool {
+        self.write.is_some()
+    }
+
+    pub fn lock(&mut self) {
+        *self = Self {
+            write: self.write.take(),
+            ..Default::default()
+        };
+    }
+
+    pub fn finish_write(&mut self, account: &mut Account) -> Result<bool> {
+        let Some((id, rx)) = self.write.take() else {
+            return Ok(false);
+        };
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {
+                self.write = Some((id, rx));
+                return Ok(false);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                anyhow::bail!(msg("error.keyring_interrupted"))
+            }
+            Ok(result) => result?,
+        }
+        account.key_id = id;
+        self.token = Default::default();
+        self.result = None;
+        self.error.clear();
+        Ok(true)
+    }
+}
+
 struct Update {
     id: i64,
     repo: String,
@@ -222,22 +256,6 @@ pub fn poll(
     if !is_open && !h.token.is_empty() {
         h.token = Default::default();
     }
-    if let Some((id, res)) = h
-        .write
-        .as_ref()
-        .and_then(|(id, rx)| rx.try_recv().ok().map(|r| (id.clone(), r)))
-    {
-        h.write = None;
-        match res {
-            Ok(()) => {
-                account.key_id = id;
-                h.token = Default::default();
-                h.result = None;
-                h.error.clear();
-            }
-            Err(e) => h.error = e.to_string(),
-        }
-    }
     if let Some(res) = h.fetch.as_ref().and_then(|rx| rx.try_recv().ok()) {
         h.fetch = None;
         match res {
@@ -337,7 +355,7 @@ pub fn panel(h: &mut Hub, ui: &mut egui::Ui, lang: Lang, id: i64, repo: &str, a:
                 .unwrap_or_else(|| format!("github-{:032x}", rand::random::<u128>()));
             h.write = Some((
                 Some(slot.clone()),
-                desktop::store_secret_async(slot, h.token.clone(), ui.ctx().clone()),
+                desktop::store_secret_async(None, slot, h.token.clone(), ui.ctx().clone()),
             ));
         }
         if let Some(slot) = &a.key_id {
@@ -483,6 +501,43 @@ mod tests {
         assert_eq!(
             files[0].link,
             "https://github.com/a/b/actions/runs/2/artifacts/4"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn pending_write_survives_lock_and_blocks_close_and_switch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut app = crate::app::App::default();
+        app.load(tmp.path())?;
+        let root = app.library.as_ref().unwrap().root.clone();
+        let (tx, rx) = mpsc::channel();
+        app.board.github.write = Some((Some("mock".into()), rx));
+        app.board.github.lock();
+        assert!(!app.can_close());
+        let other = tempfile::tempdir()?;
+        assert!(app.apply_library_path(other.path().to_owned()).is_err());
+        assert!(app.load(other.path()).is_err());
+        tx.send(Ok(())).unwrap();
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| app.show(ctx));
+        assert_eq!(
+            app.desk.settings.github[&root].key_id.as_deref(),
+            Some("mock")
+        );
+        assert!(app.can_close());
+        let (tx, rx) = mpsc::channel();
+        app.board.github.write = Some((None, rx));
+        drop(tx);
+        assert!(app
+            .board
+            .github
+            .finish_write(app.desk.settings.github.get_mut(&root).unwrap())
+            .is_err());
+        assert!(app.can_close());
+        assert_eq!(
+            app.desk.settings.github[&root].key_id.as_deref(),
+            Some("mock")
         );
         Ok(())
     }

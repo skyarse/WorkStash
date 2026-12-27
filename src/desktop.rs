@@ -111,13 +111,19 @@ pub fn open_in_file_manager(path: &Path) -> Result<()> {
 const MAX_CLIPBOARD_CHECK_BYTES: u64 = 1024 * 1024;
 
 pub fn store_secret_async(
+    source: Option<crate::library::LibrarySource>,
     token: String,
     secret: Zeroizing<String>,
     ctx: egui::Context,
 ) -> mpsc::Receiver<Result<()>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let res = store_secret_blocking(&token, &secret);
+        let res = match source {
+            Some(source) => source.reopen().and_then(|lib| {
+                lib.write_secret(&token, |slot| store_secret_blocking(slot, &secret))
+            }),
+            None => store_secret_blocking(&token, &secret),
+        };
         let _ = tx.send(res);
         ctx.request_repaint();
     });
@@ -125,12 +131,16 @@ pub fn store_secret_async(
 }
 
 pub fn read_secret_async(
+    source: crate::library::LibrarySource,
     token: String,
     ctx: egui::Context,
 ) -> mpsc::Receiver<Result<Zeroizing<String>>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let res = read_secret_blocking(&token);
+        let res = source
+            .reopen()
+            .and_then(|lib| lib.keyring_slot(&token))
+            .and_then(|(slot, _)| read_secret_blocking(&slot));
         let _ = tx.send(res);
         ctx.request_repaint();
     });
@@ -195,7 +205,7 @@ pub(crate) fn read_secret_blocking(token: &str) -> Result<Zeroizing<String>> {
     })
 }
 
-fn delete_secrets_blocking(tokens: &[String]) -> Result<()> {
+pub(crate) fn delete_secrets_blocking(tokens: &[String]) -> Result<()> {
     if tokens.is_empty() {
         return Ok(());
     }

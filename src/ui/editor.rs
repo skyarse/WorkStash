@@ -29,6 +29,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         },
     );
 
+    let mut save_copy = false;
+    if d.conflict {
+        ui.label(tr(lang, "error.edit_conflict"));
+        save_copy = ui.button(tr(lang, "editor.save_copy")).clicked();
+    }
     let mut discard_clicked = false;
     if d.restored {
         ui.horizontal_wrapped(|ui| {
@@ -263,11 +268,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         return;
     }
 
-    if save_clicked {
-        let Some(d) = app.draft.take() else {
+    if save_clicked || save_copy {
+        let Some(mut d) = app.draft.take() else {
             return;
         };
-        let result = app.library.as_mut().unwrap().save_entry(&d);
+        let lib = app.library.as_mut().unwrap();
+        let result = if save_copy {
+            lib.save_conflict_copy(&d)
+        } else {
+            lib.save_entry(&d)
+        };
         match result {
             Ok(id) => {
                 let visible_in_scope = match app.scope {
@@ -295,6 +305,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.report(r);
             }
             Err(e) => {
+                if let Some(id) = d.id {
+                    if let Ok(detail) = lib.entry_detail(id) {
+                        d.conflict = detail.map(|e| e.origin) != d.origin;
+                    }
+                }
                 app.status = format!("{e:#}");
                 app.draft = Some(d);
             }

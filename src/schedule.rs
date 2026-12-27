@@ -2,12 +2,12 @@ use crate::{
     app::{config_file, App},
     desktop,
     i18n::{msg, tr},
-    library::{unix_now, Library, SnapshotChange, MAX_WORKFLOW_REVISIONS},
+    library::{unix_now, Library, LibrarySource, SnapshotChange, MAX_WORKFLOW_REVISIONS},
     model::EntryKind,
     remote::{self, Remote, Resource},
     vault::Vault,
 };
-use anyhow::{ensure, Context, Result};
+use anyhow::{ensure, Result};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -61,7 +61,13 @@ impl Worker {
     pub fn busy(&self) -> bool {
         self.rx.is_some()
     }
-    fn start(&mut self, root: PathBuf, plan: &Plan, notify: bool, ctx: Option<egui::Context>) {
+    fn start(
+        &mut self,
+        root: LibrarySource,
+        plan: &Plan,
+        notify: bool,
+        ctx: Option<egui::Context>,
+    ) {
         let now = Instant::now();
         if self.busy()
             || self
@@ -88,9 +94,14 @@ impl Worker {
 fn due(lib: &Library, base: &str, minutes: i64, now: i64) -> Result<bool> {
     Ok(lib.db.execute("INSERT INTO sync_times VALUES(?1,?2) ON CONFLICT(base) DO UPDATE SET checked=?2 WHERE checked<=?3 OR checked>?2",rusqlite::params![base,now,now-minutes.clamp(5,1440)*60])?>0)
 }
-fn run(root: PathBuf, plan: &Plan, stop: &AtomicBool, tray: bool, notify: bool) -> Result<Outcome> {
-    ensure!(root.join("catalog.sqlite3").is_file(), msg("error.folder"));
-    let mut lib = Library::open(root.parent().context(msg("error.folder"))?)?;
+fn run(
+    root: LibrarySource,
+    plan: &Plan,
+    stop: &AtomicBool,
+    tray: bool,
+    notify: bool,
+) -> Result<Outcome> {
+    let mut lib = root.reopen()?;
     let mut out = Outcome::default();
     if tray && Vault::load(&lib)?.locked() {
         return Ok(out);
@@ -112,14 +123,18 @@ fn run(root: PathBuf, plan: &Plan, stop: &AtomicBool, tray: bool, notify: bool) 
         if targets.is_empty() {
             continue;
         }
-        let remote = match desktop::read_secret_blocking(slot).and_then(|k| Remote::new(base, &k)) {
+        let remote = match lib
+            .keyring_slot(slot)
+            .and_then(|(key, _)| desktop::read_secret_blocking(&key))
+            .and_then(|k| Remote::new(base, &k))
+        {
             Ok(r) => r,
             Err(_) => {
                 out.failed = true;
                 continue;
             }
         };
-        for (entry, source, id) in targets {
+        for (entry, id) in targets {
             if stop.load(Ordering::Acquire) {
                 break;
             }
@@ -127,14 +142,11 @@ fn run(root: PathBuf, plan: &Plan, stop: &AtomicBool, tray: bool, notify: bool) 
                 if stop.load(Ordering::Acquire) {
                     return Ok(false);
                 }
-                ensure!(s.source == source, msg("error.n8n_response"));
-                let section = lib.db.query_row(
-                    "SELECT section FROM entries WHERE id=? AND source=? AND trashed_at IS NULL",
-                    rusqlite::params![entry, source],
-                    |r| r.get(0),
-                )?;
-                let (_, change) =
-                    lib.snapshot(section, EntryKind::Workflow, &source, &s.title, &s.value)?;
+                ensure!(
+                    Some(&s.source) == entry.source.as_ref(),
+                    msg("error.n8n_response")
+                );
+                let (_, change) = lib.apply_download(entry.section, &s, Some(&entry.token))?;
                 Ok(!matches!(change, SnapshotChange::Same))
             });
             match result {
@@ -153,17 +165,17 @@ fn run(root: PathBuf, plan: &Plan, stop: &AtomicBool, tray: bool, notify: bool) 
     }
     Ok(out)
 }
-fn targets(lib: &Library, base: &str) -> Result<Vec<(i64, String, String)>> {
+fn targets(lib: &Library, base: &str) -> Result<Vec<(crate::model::EntrySummary, String)>> {
     let mut result = Vec::new();
     for e in lib
         .entry_summaries()?
         .into_iter()
         .filter(|e| e.kind == EntryKind::Workflow)
     {
-        let Some(source) = e.source else { continue };
-        if let Some((b, Resource::Workflow, id)) = remote::parse_source_url(&source) {
+        let Some(source) = &e.source else { continue };
+        if let Some((b, Resource::Workflow, id)) = remote::parse_source_url(source) {
             if b == base {
-                result.push((e.id, source, id));
+                result.push((e, id));
             }
         }
     }
@@ -206,7 +218,7 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
     ctx.request_repaint_after(Duration::from_secs(60));
     if !busy {
         app.schedule.start(
-            lib.root.clone(),
+            lib.source.clone(),
             plan,
             app.desk.settings.notifications,
             Some(ctx.clone()),
@@ -259,7 +271,7 @@ pub fn settings(app: &mut App, ui: &mut egui::Ui) {
     });
 }
 pub struct Tray {
-    root: PathBuf,
+    root: LibrarySource,
     plan: Plan,
     notify: bool,
     worker: Worker,
@@ -267,7 +279,7 @@ pub struct Tray {
 impl Tray {
     pub fn load() -> Option<Self> {
         let mut d = crate::desk::Desk::default();
-        d.start();
+        d.start().ok()?;
         if !d.enabled("kind.workflow") {
             return None;
         }
@@ -282,7 +294,7 @@ impl Tray {
             .remove(&root)
             .filter(|p| p.tray && !p.servers.is_empty())?;
         Some(Self {
-            root,
+            root: LibrarySource::capture(&root).ok()?,
             plan,
             notify: d.settings.notifications,
             worker: Worker::default(),
@@ -324,7 +336,7 @@ mod tests {
                 kind,
                 &format!("{server}/api/v1/{path}/42"),
                 "test",
-                &serde_json::json!({"nodes":[]}),
+                &serde_json::json!({"nodes":[], "rows":[]}),
             )?;
         }
         assert_eq!(targets(&l, base)?.len(), 1);

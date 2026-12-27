@@ -146,17 +146,73 @@ fn resolve(base: &Path, raw: &str) -> Option<String> {
 }
 
 fn references(text: &str, html: bool, mut target: impl FnMut(&str) -> Option<String>) -> String {
+    use pulldown_cmark::{Event, LinkType, Parser, Tag};
+    if html {
+        return html_references(text, &mut target);
+    }
+    let mut changes = Vec::new();
+    for (event, span) in Parser::new(text).into_offset_iter() {
+        let raw = &text[span.clone()];
+        match event {
+            Event::Start(
+                Tag::Link {
+                    link_type: LinkType::Inline,
+                    dest_url,
+                    ..
+                }
+                | Tag::Image {
+                    link_type: LinkType::Inline,
+                    dest_url,
+                    ..
+                },
+            ) => {
+                let url = dest_url.as_ref();
+                if url.is_empty() {
+                    continue;
+                }
+                let Some(tail) = raw.rmatch_indices("](").find_map(|(i, _)| {
+                    let tail = raw[i + 2..].trim_start();
+                    let tail = tail.strip_prefix('<').unwrap_or(tail);
+                    tail.starts_with(url).then_some(tail)
+                }) else {
+                    continue;
+                };
+                if let Some(item) = target(url) {
+                    let start = span.end - tail.len();
+                    let end = start + url.split('#').next().unwrap_or_default().len();
+                    changes.push((start..end, format!(":/{item}")));
+                }
+            }
+            Event::Html(_) | Event::InlineHtml(_) => {
+                changes.push((span, html_references(raw, &mut target)));
+            }
+            _ => {}
+        }
+    }
+    // A linked image has nested source ranges. Replace only the destinations, in source order.
+    changes.sort_by_key(|(span, _)| span.start);
+    let mut body = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (range, replacement) in changes {
+        if range.start < cursor {
+            continue;
+        }
+        body.push_str(&text[cursor..range.start]);
+        body.push_str(&replacement);
+        cursor = range.end;
+    }
+    body.push_str(&text[cursor..]);
+    body
+}
+
+fn html_references(text: &str, target: &mut impl FnMut(&str) -> Option<String>) -> String {
     let mut body = text.to_owned();
-    let attrs: &[(&str, &str)] = if html {
-        &[
-            ("src=\"", "\""),
-            ("href=\"", "\""),
-            ("src='", "'"),
-            ("href='", "'"),
-        ]
-    } else {
-        &[("](", ")"), ("src=\"", "\"")]
-    };
+    let attrs = &[
+        ("src=\"", "\""),
+        ("href=\"", "\""),
+        ("src='", "'"),
+        ("href='", "'"),
+    ];
     for &(prefix, end) in attrs {
         let mut rest = body.as_str();
         let mut result = String::new();
@@ -411,6 +467,9 @@ mod tests {
         fs::write(&path, "new body")?;
         let slot = format!("edit/{id}");
         lib.keep_draft(&crate::model::Draft {
+            origin: Some(note.origin),
+            lock: None,
+            conflict: false,
             id: Some(id),
             section: note.summary.section,
             kind: EntryKind::Joplin,
@@ -475,5 +534,65 @@ mod tests {
         assert!(resolve(Path::new("one"), "../../external").is_none());
         assert!(resolve(Path::new(""), "file:///tmp/other").is_none());
         Ok(())
+    }
+
+    #[test]
+    fn reimport_returns_only_missing_notes_and_preserves_multiword_tags() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut lib = Library::open(tmp.path())?;
+        let dir = tmp.path().join("docs");
+        fs::create_dir(&dir)?;
+        fs::write(dir.join("a.md"), "---\ntags: [Home Lab]\n---\nalpha")?;
+        fs::write(dir.join("b.md"), "beta")?;
+        import_with(&mut lib, &dir, Some)?;
+        let saved = lib
+            .entry_summaries()?
+            .into_iter()
+            .find(|e| e.title == "a")
+            .unwrap();
+        assert_eq!(saved.tags, ["Home Lab"]);
+        lib.save_text(
+            Some(saved.id),
+            saved.section,
+            EntryKind::Joplin,
+            "edited",
+            "local",
+            &saved.tags,
+        )?;
+        for _ in 0..2 {
+            let id = lib
+                .entry_summaries()?
+                .into_iter()
+                .find(|e| e.title == "b")
+                .unwrap()
+                .id;
+            lib.trash_entries(&[id])?;
+            lib.purge_trash(&[id])?;
+            let mut shown = false;
+            import_with(&mut lib, &dir, |p| {
+                shown = true;
+                assert_eq!(p.books.iter().map(|b| b.duplicates).sum::<usize>(), 1);
+                Some(p)
+            })?;
+            assert!(shown);
+            assert_eq!(lib.entry_summaries()?.len(), 2);
+            let current = lib.entry_detail(saved.id)?.unwrap();
+            assert_eq!(current.body, "local");
+            assert_eq!(current.summary.tags, ["Home Lab"]);
+        }
+        import_with(&mut lib, &dir, |_| panic!("complete batch must be skipped"))?;
+        Ok(())
+    }
+    #[test]
+    fn markdown_rewrites_real_destinations_and_leaves_code_alone() {
+        let code = "\x60[doc](b.md)\x60\n\n~~~md\n![demo](a.png)\n<img src=\"a.png\">\n~~~\n\n";
+        let raw = format!("{code}[![фото](a.png)](b.md#top \"Title\")");
+        let result = references(&raw, false, |s| {
+            Some(if s == "a.png" { "img" } else { "note" }.into())
+        });
+        assert_eq!(
+            result,
+            format!("{code}[![фото](:/img)](:/note#top \"Title\")")
+        );
     }
 }

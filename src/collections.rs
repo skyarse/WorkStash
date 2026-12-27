@@ -11,17 +11,38 @@ use std::{
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const BACKUP_RETRY: Duration = Duration::from_secs(300);
+
+pub enum BackupJob {
+    Check,
+    Daily(i64),
+}
 
 #[derive(Default)]
 pub struct Manager {
     pub transfer: Option<mpsc::Receiver<Result<Option<PathBuf>>>>,
     pub checked: Option<i64>,
-    pub managed: bool,
+    pub backup: Option<BackupJob>,
+    pub retry_at: Option<Instant>,
     pub size: Option<u64>,
     pub measure: Option<mpsc::Receiver<Result<u64>>>,
 }
+impl Manager {
+    pub fn finish_backup(&mut self, success: bool) {
+        if let Some(BackupJob::Daily(day)) = self.backup.take() {
+            if success {
+                self.checked = Some(day);
+                self.retry_at = None;
+            } else {
+                self.retry_at = Some(Instant::now() + BACKUP_RETRY);
+            }
+        }
+    }
+}
+
 pub fn default_dir() -> Result<PathBuf> {
     let root = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
@@ -107,7 +128,7 @@ pub fn restore_temp(archive: &Path, dest: &Path) -> Result<tempfile::TempDir> {
         msg("error.archive_path")
     );
     {
-        let lib = Library::open(stage.path())?;
+        let mut lib = Library::open(stage.path())?;
         ensure!(
             lib.db
                 .query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))?
@@ -115,21 +136,9 @@ pub fn restore_temp(archive: &Path, dest: &Path) -> Result<tempfile::TempDir> {
                 && !lib.db.prepare("PRAGMA foreign_key_check")?.exists([])?,
             msg("error.archive_path")
         );
-        lib.db.execute("DELETE FROM pending_secret_deletions", [])?;
+        lib.inherit_keyring()?;
         lib.entry_summaries()?;
-        let mut refs = lib.db.prepare(
-            "SELECT asset FROM entries WHERE asset IS NOT NULL
-            UNION SELECT asset FROM entry_revisions
-            UNION SELECT asset FROM joplin_items WHERE asset IS NOT NULL
-            UNION SELECT archive FROM joplin_imports",
-        )?;
-        for relative in refs.query_map([], |r| r.get::<_, String>(0))? {
-            let relative = relative?;
-            ensure!(
-                crate::library::asset_path(&lib.root, &relative)? == lib.root.join(relative),
-                msg("error.asset_path")
-            );
-        }
+        crate::library::validate_assets(&lib.db, &lib.root)?;
     }
     Ok(stage)
 }
@@ -139,7 +148,7 @@ impl App {
         if !self.can_close() {
             return;
         }
-        let root = self.library.as_ref().unwrap().root.clone();
+        let source = self.library.as_ref().unwrap().source.clone();
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.manager.transfer = Some(rx);
@@ -164,7 +173,7 @@ impl App {
                     return Ok(None);
                 };
                 ensure!(
-                    !folder.canonicalize()?.starts_with(&root),
+                    !folder.canonicalize()?.starts_with(&source.root),
                     msg("error.backup_location")
                 );
                 let tmp = tempfile::tempdir_in(&folder)?;
@@ -172,7 +181,7 @@ impl App {
                     Some(p) => p,
                     None => {
                         let dest = tmp.path().join("snapshot.tar.gz");
-                        Library::open(root.parent().unwrap())?.backup_to_archive(&dest)?;
+                        source.reopen()?.backup_to_archive(&dest)?;
                         dest
                     }
                 };
@@ -220,15 +229,18 @@ impl App {
             .as_ref()
             .is_some_and(|l| self.desk.settings.backups.contains_key(&l.root))
         {
-            ctx.request_repaint_after(Duration::from_secs(300));
+            let now = Instant::now();
+            let retry = self.manager.retry_at.filter(|&when| when > now);
+            ctx.request_repaint_after(retry.map_or(BACKUP_RETRY, |when| when - now));
             let today = unix_now() / 86400;
             if self.export_job.is_none()
                 && self.import_job.is_none()
                 && !self.server_busy()
                 && self.manager.checked != Some(today)
-                && self.flush_draft_now()
+                && retry.is_none()
             {
-                self.manager.checked = Some(today);
+                // Starting can fail before the worker exists, e.g. while flushing a draft.
+                self.manager.retry_at = Some(now + BACKUP_RETRY);
                 crate::backups::start(self, ctx, false);
             }
         }
@@ -344,6 +356,88 @@ mod tests {
         fs::write(&out, b"bad")?;
         assert!(restore(&out, tmp.path()).is_err());
         assert_eq!(lib.entry_summaries()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn packing_and_restore_both_require_skill_manifest() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut lib = Library::open(tmp.path())?;
+        let folder = tmp.path().join("example");
+        fs::create_dir(&folder)?;
+        fs::write(folder.join("SKILL.md"), "original")?;
+        lib.import(1, &folder)?;
+        let asset = lib.entry_summaries()?.remove(0).asset.unwrap();
+        fs::remove_file(lib.root.join(asset).join("SKILL.md"))?;
+        let archive = tmp.path().join("broken.tar.gz");
+        assert!(lib.backup_to_archive(&archive).is_err());
+        let root = lib.root.clone();
+        drop(lib);
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            fs::File::create(&archive)?,
+            flate2::Compression::fast(),
+        ));
+        tar.append_dir_all("WorkStash.library", &root)?;
+        tar.into_inner()?.finish()?;
+        let err = restore_temp(&archive, tmp.path()).unwrap_err();
+        assert!(format!("{err:#}").contains("SKILL.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn copies_read_inherited_secrets_but_write_and_delete_only_their_own() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut original = Library::open(tmp.path())?;
+        let id = original.save_text(
+            None,
+            1,
+            crate::model::EntryKind::Credential,
+            "example",
+            "",
+            &[],
+        )?;
+        let primary = original.entry_detail(id)?.unwrap().summary.token;
+        let named = original.add_secret(id, "secondary")?;
+        let (profile, api) = original.save_n8n_profile("example", "https://example.test")?;
+        original
+            .db
+            .execute("INSERT INTO pending_secret_deletions VALUES('old')", [])?;
+        let archive = tmp.path().join("copy.tar.gz");
+        original.backup_to_archive(&archive)?;
+        let dest = restore_temp(&archive, tmp.path())?;
+        let mut copy = Library::open(dest.path())?;
+        assert!(copy.pending_deletions()?.is_empty());
+        assert_eq!(copy.keyring_slot(&primary)?, (primary.clone(), true));
+        assert!(copy
+            .write_secret(&primary, |_| anyhow::bail!("cancelled"))
+            .is_err());
+        assert_eq!(copy.keyring_slot(&primary)?, (primary.clone(), true));
+        assert_eq!(copy.remove_secret(id, &named)?, None);
+        for token in [&primary, &api] {
+            copy.write_secret(token, |slot| {
+                assert_ne!(slot, token);
+                Ok(())
+            })?;
+            assert_eq!(original.keyring_slot(token)?, (token.clone(), false));
+        }
+        let local = copy.keyring_slot(&primary)?.0;
+        let scheduled = copy.n8n_profiles()?.remove(0).credential_token.unwrap();
+        assert_eq!(scheduled, api);
+        let local_api = copy.keyring_slot(&scheduled)?.0;
+        assert_ne!(local_api, api);
+        assert_eq!(copy.entry_detail(id)?.unwrap().summary.token, primary);
+        copy.backup_to_archive(&archive)?;
+        let nested = restore_temp(&archive, tmp.path())?;
+        let mut third = Library::open(nested.path())?;
+        assert_eq!(third.keyring_slot(&primary)?, (local.clone(), true));
+        third.trash_entries(&[id])?;
+        assert!(third.purge_trash(&[id])?.is_empty());
+        assert_eq!(third.delete_n8n_profile(profile)?, None);
+        assert!(third.pending_deletions()?.is_empty());
+        copy.trash_entries(&[id])?;
+        assert_eq!(copy.purge_trash(&[id])?, vec![local]);
+        assert_eq!(copy.delete_n8n_profile(profile)?, Some(local_api));
+        assert_eq!(original.pending_deletions()?, ["old"]);
         Ok(())
     }
 }

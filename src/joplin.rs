@@ -80,6 +80,21 @@ fn existing(db: &rusqlite::Connection, key: &str) -> Result<Option<(i64, bool)>>
     })
 }
 
+fn complete_batch(db: &rusqlite::Connection, batch: &str) -> Result<bool> {
+    // A purged note may already have been recovered in a later partial import.
+    Ok(db
+        .prepare(
+            "SELECT 1 FROM joplin_imports WHERE batch=?1 AND NOT EXISTS (
+            SELECT 1 FROM joplin_items old WHERE old.batch=?1 AND old.kind=1
+            AND old.entry_id IS NULL AND NOT EXISTS (
+                SELECT 1 FROM joplin_items other WHERE other.kind=1
+                AND other.item=old.item AND other.entry_id IS NOT NULL
+            )
+        )",
+        )?
+        .exists([batch])?)
+}
+
 #[cfg(test)]
 fn import(library: &mut Library, source: &Path) -> Result<String> {
     import_with(library, source, Some)
@@ -119,16 +134,7 @@ pub fn import_with(
     let (mut batch, archive_size) = copy_and_hash(&source_real, &original)?;
 
     // Fast read-only duplicate check before unpacking the archive.
-    let already_exists: bool = library
-        .db
-        .query_row(
-            "SELECT 1 FROM joplin_imports WHERE batch = ?",
-            [&batch],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if already_exists {
+    if complete_batch(&library.db, &batch)? {
         return Ok(msg("jex.duplicate").into());
     }
 
@@ -432,6 +438,17 @@ pub fn import_with(
             .filter(|i| i.kind == 4 && i.asset.is_none())
             .count();
     }
+    if complete_batch(&library.db, &batch)? {
+        return Ok(msg("jex.duplicate").into());
+    }
+    if library
+        .db
+        .prepare("SELECT 1 FROM joplin_imports WHERE batch=?")?
+        .exists([&batch])?
+    {
+        // Keep the remaining notes and their original attachment paths intact.
+        batch = format!("{batch}-{:032x}", rand::random::<u128>());
+    }
     if total != notes.len() || converted.is_some() {
         fs::remove_file(&original)?;
         let manifest = stage.path().join("import.json");
@@ -452,19 +469,6 @@ pub fn import_with(
         tx.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))? == db_version,
         msg("import.changed")
     );
-    let already_exists_tx: bool = tx
-        .query_row(
-            "SELECT 1 FROM joplin_imports WHERE batch = ?",
-            [&batch],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if already_exists_tx {
-        tx.rollback()?;
-        return Ok(msg("jex.duplicate").into());
-    }
-
     tx.execute(
         "INSERT INTO joplin_imports(batch, archive) VALUES(?, ?)",
         params![&batch, &archive_rel],

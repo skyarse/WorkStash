@@ -1,5 +1,5 @@
 use crate::i18n::msg_fmt;
-use crate::{joplin, library::Library};
+use crate::{joplin, library::LibrarySource};
 use anyhow::Result;
 use eframe::egui;
 use std::{path::PathBuf, sync::mpsc, thread};
@@ -22,12 +22,8 @@ pub struct ImportJob {
 }
 
 impl ImportJob {
-    #[cfg(test)]
-    pub fn start(parent: PathBuf, section: i64, paths: Vec<PathBuf>, ctx: egui::Context) -> Self {
-        Self::launch(parent, section, paths, false, ctx)
-    }
     pub fn launch(
-        parent: PathBuf,
+        source: LibrarySource,
         section: i64,
         paths: Vec<PathBuf>,
         notebook: bool,
@@ -37,7 +33,7 @@ impl ImportJob {
         let (send, updates) = mpsc::channel();
         thread::spawn(move || {
             let result = (|| {
-                let mut library = Library::open(&parent)?;
+                let mut library = source.reopen()?;
                 let mut messages = Vec::new();
                 let mut added = 0;
                 let mut failed = 0;
@@ -106,12 +102,13 @@ mod tests {
         let workspace = tempfile::tempdir()?;
         let note = folder.path().join("Заметка.txt");
         fs::write(&note, "Содержимое")?;
-        let library = Library::open(workspace.path())?;
+        let library = crate::library::Library::open(workspace.path())?;
         let section = library.add_section("Проект")?;
-        let job = ImportJob::start(
-            workspace.path().to_owned(),
+        let job = ImportJob::launch(
+            library.source.clone(),
             section,
             vec![note, folder.path().join("missing.txt")],
+            false,
             egui::Context::default(),
         );
         let mut progress = Vec::new();

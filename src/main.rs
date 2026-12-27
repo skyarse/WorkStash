@@ -12,6 +12,7 @@ mod i18n;
 mod import;
 mod joplin;
 mod kde;
+mod keyring;
 mod launcher;
 mod library;
 mod model;

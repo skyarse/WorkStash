@@ -51,6 +51,17 @@ For desktop menu integration and automatic delta updates via `.zsync`, open the 
 
 ## Workspace, Notes, Vault & Desktop Integration
 
+### Unreleased changes on `dev`
+
+**Before opening a library in this build, close older WorkStash windows and keep a verified backup.** Opening the library upgrades its catalog to schema 10. To go back to v0.3.0, use that version to restore the pre-upgrade archive in a separate directory. Keep a separate backup of your desktop keyring.
+
+- If a library moves or disappears, reopen it before continuing. Automatic backups preserve the existing archives and retry after five minutes while the app is open and unlocked. Backup checks also require each imported skill to contain `SKILL.md`.
+- Copies and restores made through this build can read the original system passwords on the same desktop. Saving a password or n8n key in a copy creates a separate keyring entry. Deleting a copied card or profile leaves the original secret intact. Earlier copies and folders duplicated outside WorkStash may still share writable secrets. Use **Manage libraries** to make a fresh copy.
+- Each draft has one editor at a time. New notes and prompts share a draft. If another window changes an entry, use **Save as a new entry** to keep your edits separately. Closing a window preserves unrelated settings changed in other windows and waits for pending GitHub keyring operations.
+- n8n refreshes ignore deleted entries. A successful download can replace a missing file without creating an unusable history entry. WorkStash validates the structure of a snapshot before restoring a revision.
+- Reimporting a Joplin or Markdown export offers to restore missing notes. Code examples keep their literal links. Use double quotes around tags with spaces or separators, such as `"Home Lab"`. Imported card URLs are searchable, including cards from earlier versions.
+- The CSV preview chooses one encoding for all rows. Use **UTF-8** or **Windows-1251** to override it. The preview reads up to 8 MiB of CSV and displays up to 10,000 rows, 1,024 columns and 250,000 cells. Larger files remain available for export.
+
 ### Project workspace (v0.3.0)
 
 **Back up before opening an existing library in v0.3.0.** Opening it upgrades the catalog to schema 9. To return to an earlier build, restore the pre-upgrade backup into a separate directory and open that copy in the earlier version. Keep a separate backup of your desktop keyring.
