@@ -1,9 +1,7 @@
 use crate::i18n::{msg, msg_fmt};
-#[cfg(test)]
-use crate::model::EntryFields;
 use crate::model::{
-    Draft, DraftRecord, EntryDetail, EntryKind, EntryRevision, EntrySummary, JoplinAttachment,
-    JoplinMeta, N8nProfile, SkillMeta, WorkflowCredential,
+    Draft, DraftRecord, EntryDetail, EntryFields, EntryKind, EntryRevision, EntrySummary,
+    JoplinAttachment, JoplinMeta, N8nProfile, SkillMeta, WorkflowCredential,
 };
 use anyhow::{bail, ensure, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -12,12 +10,12 @@ use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
     io::{Read, Write},
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA_VERSION: i32 = 9;
+const SCHEMA_VERSION: i32 = 10;
 pub const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_IMPORT_FILES: usize = 10_000;
 pub const PREVIEW_LIMIT: usize = 64 * 1024;
@@ -30,7 +28,49 @@ pub enum SnapshotChange {
     Same,
     Updated(String),
 }
+#[derive(Clone, PartialEq, Eq)]
+pub struct LibrarySource {
+    pub root: PathBuf,
+    catalog: (u64, u64),
+    files: (u64, u64),
+}
+
+impl LibrarySource {
+    pub fn capture(root: &Path) -> Result<Self> {
+        let catalog = fs::symlink_metadata(root.join("catalog.sqlite3"))?;
+        let files = fs::symlink_metadata(root.join("files"))?;
+        ensure!(
+            catalog.is_file() && files.is_dir(),
+            msg("error.library_changed")
+        );
+        Ok(Self {
+            root: root.into(),
+            catalog: (catalog.dev(), catalog.ino()),
+            files: (files.dev(), files.ino()),
+        })
+    }
+
+    pub fn verify(&self) -> Result<()> {
+        ensure!(
+            *self == Self::capture(&self.root)?,
+            msg("error.library_changed")
+        );
+        Ok(())
+    }
+
+    pub fn reopen(&self) -> Result<Library> {
+        self.verify()?;
+        let db = Connection::open_with_flags(
+            self.root.join("catalog.sqlite3"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )?;
+        self.verify()?;
+        Library::initialize(db, self.clone(), false)
+    }
+}
+
 pub struct Library {
+    pub source: LibrarySource,
     pub workflow_limit: usize,
     pub root: PathBuf,
     pub db: Connection,
@@ -44,7 +84,12 @@ impl Library {
             .mode(0o700)
             .recursive(true)
             .create(root.join("files"))?;
-        let mut db = Connection::open(root.join("catalog.sqlite3"))?;
+        let db = Connection::open(root.join("catalog.sqlite3"))?;
+        Self::initialize(db, LibrarySource::capture(&root)?, true)
+    }
+
+    fn initialize(mut db: Connection, source: LibrarySource, migrate_schema: bool) -> Result<Self> {
+        let root = source.root.clone();
         db.busy_timeout(Duration::from_secs(5))?;
         let version: i32 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         ensure!(version <= SCHEMA_VERSION, msg("error.newer_schema"));
@@ -53,8 +98,13 @@ impl Library {
              PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;",
         )?;
-        migrate(&mut db, &root, version)?;
+        if migrate_schema {
+            migrate(&mut db, &root, version)?;
+        } else {
+            ensure!(version == SCHEMA_VERSION, msg("error.library_changed"));
+        }
         Ok(Self {
+            source,
             root,
             db,
             workflow_limit: MAX_WORKFLOW_REVISIONS,
@@ -63,6 +113,7 @@ impl Library {
 
     // Linux directory locks coordinate all library connections, including other processes.
     pub fn asset_write_guard(&self) -> Result<fs::File> {
+        self.source.verify()?;
         let files = fs::File::open(self.root.join("files"))?;
         files.try_lock_shared().context(msg("error.backup_busy"))?;
         Ok(files)
@@ -164,7 +215,7 @@ impl Library {
             .context(msg("access.duplicate"))
     }
 
-    pub fn remove_secret(&mut self, id: i64, token: &str) -> Result<()> {
+    pub fn remove_secret(&mut self, id: i64, token: &str) -> Result<Option<String>> {
         let tx = self.db.transaction()?;
         ensure!(
             tx.execute(
@@ -173,8 +224,9 @@ impl Library {
             )? == 1,
             msg("error.entry")
         );
-        tx.execute("INSERT INTO pending_secret_deletions VALUES(?)", [token])?;
-        Ok(tx.commit()?)
+        let slot = crate::keyring::detach(&tx, token)?;
+        tx.commit()?;
+        Ok(slot)
     }
 
     pub fn entry_summaries(&self) -> Result<Vec<EntrySummary>> {
@@ -248,15 +300,15 @@ impl Library {
             .db
             .query_row(
                 "SELECT e.id, e.section, e.kind, e.title, e.asset, e.source, e.token,
-                        f.entry IS NOT NULL, e.created_at, e.updated_at, e.last_used, e.body, e.fields
+                        f.entry IS NOT NULL, e.created_at, e.updated_at, e.last_used, e.body, e.fields, e.token || ':' || e.edit_version
                  FROM entries e
                  LEFT JOIN favorites f ON f.entry = e.id
                  WHERE e.id = ? AND e.trashed_at IS NULL",
                 [id],
-                |r| Ok((row_to_summary(r)?, r.get::<_, String>(11)?, r.get::<_, String>(12)?)),
+                |r| Ok((row_to_summary(r)?, r.get::<_, String>(11)?, r.get::<_, String>(12)?, r.get::<_, String>(13)?)),
             )
             .optional()?;
-        let Some((mut summary, body, raw_fields)) = row else {
+        let Some((mut summary, body, raw_fields, origin)) = row else {
             return Ok(None);
         };
         summary.tags = load_entry_tags(&self.db, id)?;
@@ -308,6 +360,7 @@ impl Library {
             Vec::new()
         };
         Ok(Some(EntryDetail {
+            origin,
             related: self.related(id)?,
             fields: serde_json::from_str(&raw_fields)?,
             secrets,
@@ -362,12 +415,9 @@ impl Library {
         let Some((rev_title, rev_body, rev_asset)) = rev else {
             bail!(msg("error.revision"));
         };
-        let rev_path = asset_path(&self.root, &rev_asset)?;
+        let value = read_snapshot(&self.root, &rev_asset, kind)?;
         let creds = if kind == EntryKind::Workflow {
-            let bytes = fs::read(&rev_path)?;
-            serde_json::from_slice::<Value>(&bytes)
-                .map(|v| extract_workflow_credentials(&v))
-                .unwrap_or_default()
+            extract_workflow_credentials(&value)
         } else {
             Vec::new()
         };
@@ -418,6 +468,7 @@ impl Library {
             !parent_real.starts_with(&self.root),
             msg("error.backup_location")
         );
+        self.source.verify()?;
         let guard = fs::File::open(self.root.join("files"))?;
         guard.try_lock().context(msg("error.files_busy"))?;
         let staging = tempfile::tempdir()?;
@@ -432,19 +483,7 @@ impl Library {
         // Validate the actual snapshot, including historical revisions and JEX attachments.
         let copy =
             Connection::open_with_flags(&db_copy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut refs = copy.prepare(
-            "SELECT asset FROM entries WHERE asset IS NOT NULL
-             UNION SELECT asset FROM entry_revisions
-             UNION SELECT asset FROM joplin_items WHERE asset IS NOT NULL
-             UNION SELECT archive FROM joplin_imports",
-        )?;
-        for relative in refs.query_map([], |row| row.get::<_, String>(0))? {
-            let relative = relative?;
-            ensure!(
-                asset_path(&self.root, &relative)? == self.root.join(relative),
-                msg("error.asset_path")
-            );
-        }
+        validate_assets(&copy, &self.root)?;
         let tmp_archive = tempfile::NamedTempFile::new_in(&parent_real)?;
         {
             let gz = flate2::write::GzEncoder::new(
@@ -461,9 +500,14 @@ impl Library {
             gz.finish()?;
             tmp_archive.as_file().flush()?;
         }
+        drop(guard);
         if overwrite {
+            // Keep the previous manual backup until the new archive passes a test restore.
+            crate::backups::test_restore(tmp_archive.path()).context(msg("bk.error"))?;
+            self.source.verify()?;
             tmp_archive.persist(dest)?;
         } else {
+            self.source.verify()?;
             tmp_archive.persist_noclobber(dest)?;
         }
         Ok(())
@@ -887,6 +931,10 @@ impl Library {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        let _drafts = ids
+            .iter()
+            .map(|id| self.lock_draft(&format!("edit/{id}")))
+            .collect::<Result<Vec<_>>>()?;
         let tx = self.db.transaction()?;
         {
             let mut check =
@@ -913,15 +961,33 @@ impl Library {
         }
     }
 
+    pub fn lock_draft(&self, slot: &str) -> Result<fs::File> {
+        self.source.verify()?;
+        let dir = self.root.join(".draft-locks");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        // Keep a stable inode across opens. The OS releases the lock even after a crash.
+        let file = fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(slot.replace('/', "-")))?;
+        file.try_lock().context(msg("error.draft_busy"))?;
+        Ok(file)
+    }
+
     pub fn draft(&self, slot: &str) -> Result<Option<DraftRecord>> {
         Ok(self
             .db
             .query_row(
-                "SELECT section, kind, title, body, tags, fields FROM drafts WHERE slot = ?",
+                "SELECT section, kind, title, body, tags, fields, origin FROM drafts WHERE slot = ?",
                 [slot],
                 |r| {
                     let raw: String = r.get(5)?;
                     Ok(DraftRecord {
+                        origin:r.get(6)?,
                         fields: serde_json::from_str(&raw).map_err(|err| {
                             rusqlite::Error::FromSqlConversionFailure(
                                 5,
@@ -940,10 +1006,18 @@ impl Library {
             .optional()?)
     }
 
+    fn ensure_draft_lock(&self, d: &Draft) -> Result<Option<fs::File>> {
+        if d.lock.is_some() {
+            return Ok(None);
+        }
+        self.lock_draft(&draft_slot(d.id, d.kind)).map(Some)
+    }
+
     pub fn keep_draft(&self, d: &Draft) -> Result<()> {
+        let _lock = self.ensure_draft_lock(d)?;
         self.db.execute(
-            "INSERT OR REPLACE INTO drafts(slot, section, kind, title, body, tags,fields) VALUES(?, ?, ?, ?, ?, ?, ?)",
-            params![draft_slot(d.id,d.kind),d.section,d.kind.as_db_str(),d.title,d.body,d.tags,serde_json::to_string(&d.fields)?],
+            "INSERT OR REPLACE INTO drafts(slot, section, kind, title, body, tags,fields,origin) VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+            params![draft_slot(d.id,d.kind),d.section,d.kind.as_db_str(),d.title,d.body,d.tags,serde_json::to_string(&d.fields)?,d.origin],
         )?;
         Ok(())
     }
@@ -966,7 +1040,15 @@ impl Library {
         body: &str,
         tags: &[String],
     ) -> Result<i64> {
+        let origin = id
+            .map(|id| self.entry_detail(id))
+            .transpose()?
+            .flatten()
+            .map(|e| e.origin);
         self.save_entry(&Draft {
+            origin,
+            lock: None,
+            conflict: false,
             id,
             section,
             kind,
@@ -994,32 +1076,26 @@ impl Library {
         let mut body = detail.body;
         tx.execute("INSERT INTO entries(section,kind,title,body,fields,created_at,updated_at) VALUES(?1,?2,?3,'',?4,?5,?5)",params![e.section,e.kind.as_db_str(),title,serde_json::to_string(&detail.fields)?,unix_now()])?;
         let new = tx.last_insert_rowid();
-        let keys = tx
-            .prepare("SELECT key FROM note_images WHERE entry=?")?
-            .query_map([id], |r| r.get::<_, String>(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        for key in keys {
-            let target = format!("workstash-image:{key}");
-            if body.contains(&target) {
-                let replacement:String=tx.query_row("INSERT INTO note_images(entry,data) SELECT ?,data FROM note_images WHERE key=? RETURNING key",params![new,key],|r|r.get(0))?;
-                body = body.replace(&target, &format!("workstash-image:{replacement}"));
-            }
-        }
+        copy_images(&tx, id, new, &mut body)?;
         tx.execute("UPDATE entries SET body=? WHERE id=?", params![body, new])?;
         replace_entry_tags_tx(&tx, new, &e.tags)?;
-        upsert_fts_row(
-            &tx,
-            new,
-            &title,
-            &format!("{body}\n{}\n{}", detail.fields.url, detail.fields.language),
-            &e.tags,
-        )?;
+        upsert_fts_row(&tx, new, &title, &detail.fields.search_text(&body), &e.tags)?;
         tx.commit()?;
         Ok(new)
     }
 
     pub fn save_entry(&mut self, draft: &Draft) -> Result<i64> {
-        let (id, section, kind) = (draft.id, draft.section, draft.kind);
+        self.save_entry_inner(draft, false)
+    }
+
+    pub fn save_conflict_copy(&mut self, draft: &Draft) -> Result<i64> {
+        ensure!(draft.id.is_some() && draft.conflict, msg("error.entry"));
+        self.save_entry_inner(draft, true)
+    }
+
+    fn save_entry_inner(&mut self, draft: &Draft, as_copy: bool) -> Result<i64> {
+        let _lock = self.ensure_draft_lock(draft)?;
+        let (id, section, kind) = (draft.id.filter(|_| !as_copy), draft.section, draft.kind);
         let title = draft.title.trim();
         let body = &draft.body;
         let fields = &draft.fields;
@@ -1032,20 +1108,21 @@ impl Library {
         }
         ensure!(!title.is_empty(), msg("error.title"));
         ensure!(kind.is_editable(), msg("error.read_only"));
-        let clean_tags = parse_tags_input(&draft.tags);
+        let mut clean_tags = parse_tags_input(&draft.tags);
         let now = unix_now();
         let tx = self.db.transaction()?;
         let saved = if let Some(id) = id {
             let current: Option<String> = tx
                 .query_row(
-                    "SELECT kind FROM entries WHERE id = ? AND trashed_at IS NULL",
-                    [id],
+                    "SELECT kind FROM entries WHERE id = ? AND trashed_at IS NULL
+                     AND token || ':' || edit_version = ?",
+                    params![id, draft.origin],
                     |r| r.get(0),
                 )
                 .optional()?;
             let current = current
                 .map(|s| EntryKind::from_db_str(&s))
-                .context(msg("error.entry"))?;
+                .context(msg("error.edit_conflict"))?;
             let allowed = matches!(
                 (current, kind),
                 (
@@ -1057,6 +1134,10 @@ impl Library {
                     | (EntryKind::Joplin, EntryKind::Joplin)
             );
             ensure!(allowed, msg("error.entry"));
+            let previous = load_entry_tags(&tx, id)?;
+            if draft.tags == format_tags_input(&previous) {
+                clean_tags = previous;
+            }
             if crate::workspace::versioned(kind) {
                 crate::workspace::snapshot(&tx, id, title, body, false)?;
             }
@@ -1079,19 +1160,17 @@ impl Library {
             "UPDATE entries SET fields=? WHERE id=?",
             params![serde_json::to_string(fields)?, saved],
         )?;
-        let indexed = format!(
-            "{body}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
-            fields.url,
-            fields.login,
-            fields.language,
-            fields.host,
-            fields.port,
-            fields.os,
-            fields.purpose,
-            fields.state
-        );
+        let mut body = std::borrow::Cow::Borrowed(body.as_str());
+        if let Some(original) = draft
+            .id
+            .filter(|_| as_copy && body.contains("workstash-image:"))
+        {
+            copy_images(&tx, original, saved, body.to_mut())?;
+            tx.execute("UPDATE entries SET body=? WHERE id=?", params![body, saved])?;
+        }
+        let indexed = fields.search_text(&body);
         upsert_fts_row(&tx, saved, title, &indexed, &clean_tags)?;
-        let slot = draft_slot(id, kind);
+        let slot = draft_slot(draft.id, draft.kind);
         tx.execute(
             "UPDATE note_images SET entry=?,slot=NULL WHERE slot=? AND instr(?,key)>0",
             params![saved, slot, body],
@@ -1190,6 +1269,7 @@ impl Library {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn snapshot(
         &mut self,
         section: i64,
@@ -1198,6 +1278,41 @@ impl Library {
         title: &str,
         value: &Value,
     ) -> Result<(i64, SnapshotChange)> {
+        let expected = self
+            .db
+            .query_row("SELECT token FROM entries WHERE source=?", [source], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?;
+        self.save_snapshot(section, kind, source, title, value, expected.as_deref())
+    }
+
+    pub fn apply_download(
+        &mut self,
+        section: i64,
+        snapshot: &crate::remote::Snapshot,
+        expected: Option<&str>,
+    ) -> Result<(i64, SnapshotChange)> {
+        self.save_snapshot(
+            section,
+            snapshot.kind.entry_kind(),
+            &snapshot.source,
+            &snapshot.title,
+            &snapshot.value,
+            expected,
+        )
+    }
+
+    fn save_snapshot(
+        &mut self,
+        section: i64,
+        kind: EntryKind,
+        source: &str,
+        title: &str,
+        value: &Value,
+        expected: Option<&str>,
+    ) -> Result<(i64, SnapshotChange)> {
+        validate_snapshot(kind, value)?;
         let _guard = self.asset_write_guard()?;
         let now = unix_now();
         let tx = self.db.transaction()?;
@@ -1210,18 +1325,33 @@ impl Library {
             .optional()?;
 
         if let Some((id, ..)) = &previous {
+            let (token, stored_kind, trashed): (String, String, bool) = tx.query_row(
+                "SELECT token,kind,trashed_at IS NOT NULL FROM entries WHERE id=?",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            ensure!(!trashed, msg("error.in_trash"));
             ensure!(
-                !tx.prepare("SELECT 1 FROM entries WHERE id=? AND trashed_at IS NOT NULL")?
-                    .exists([id])?,
-                msg("error.in_trash")
+                expected == Some(&token) && stored_kind == kind.as_db_str(),
+                msg("error.snapshot_changed")
             );
+        } else {
+            ensure!(expected.is_none(), msg("error.snapshot_changed"));
         }
-        let old_value = previous
-            .as_ref()
-            .and_then(|row| row.3.as_deref())
-            .and_then(|rel| asset_path(&self.root, rel).ok())
-            .and_then(|p| fs::File::open(p).ok())
-            .and_then(|f| serde_json::from_reader::<_, Value>(std::io::BufReader::new(f)).ok());
+        let old_value = if let Some(rel) = previous.as_ref().and_then(|row| row.3.as_deref()) {
+            match read_snapshot(&self.root, rel, kind) {
+                Ok(value) => Some(value),
+                Err(e)
+                    if e.downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    None
+                }
+                Err(e) => return Err(e.context(msg("error.snapshot_read"))),
+            }
+        } else {
+            None
+        };
         if let Some((id, old_title, ..)) = &previous {
             if old_title == title && old_value.as_ref() == Some(value) {
                 return Ok((*id, SnapshotChange::Same));
@@ -1262,16 +1392,16 @@ impl Library {
         let entry_id = if let Some((existing_id, old_title, old_body, old_asset, old_updated)) =
             &previous
         {
-            if let Some(old_rel) = old_asset {
-                let diff = old_value
-                    .map(|old_val| crate::remote::diff_snapshots(kind, &old_val, value))
-                    .unwrap_or_else(|| msg("snapshot.updated").into());
+            if let (Some(old_rel), Some(old)) = (old_asset, old_value) {
+                let diff = crate::remote::diff_snapshots(kind, &old, value);
                 tx.execute(
                     "INSERT INTO entry_revisions(entry_id, title, body, asset, diff_summary, created_at)
                      VALUES(?, ?, ?, ?, ?, ?)",
                     params![existing_id, old_title, old_body, old_rel, &diff, old_updated],
                 )?;
                 diff_summary = Some(diff);
+            } else {
+                diff_summary = Some(msg("snapshot.repaired").to_owned());
             }
             tx.execute(
                 "UPDATE entries SET title = ?, body = ?, asset = ?, updated_at = ? WHERE id = ?",
@@ -1368,12 +1498,11 @@ impl Library {
             )
             .optional()?
             .flatten();
-        if let Some(token) = &token {
-            tx.execute(
-                "INSERT OR IGNORE INTO pending_secret_deletions VALUES (?)",
-                [token],
-            )?;
-        }
+        let token = token
+            .as_deref()
+            .map(|t| crate::keyring::detach(&tx, t))
+            .transpose()?
+            .flatten();
         tx.commit()?;
         Ok(token)
     }
@@ -1417,6 +1546,70 @@ pub fn draft_slot(id: Option<i64>, kind: EntryKind) -> String {
     }
 }
 
+fn copy_images(tx: &Transaction<'_>, id: i64, new: i64, body: &mut String) -> Result<()> {
+    let keys = tx
+        .prepare("SELECT key FROM note_images WHERE entry=?")?
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for key in keys {
+        let target = format!("workstash-image:{key}");
+        if body.contains(&target) {
+            let replacement:String=tx.query_row(
+                "INSERT INTO note_images(entry,data) SELECT ?,data FROM note_images WHERE key=? RETURNING key",
+                params![new,key],|r|r.get(0))?;
+            *body = body.replace(&target, &format!("workstash-image:{replacement}"));
+        }
+    }
+    Ok(())
+}
+
+fn validate_snapshot(kind: EntryKind, value: &Value) -> Result<()> {
+    match kind {
+        EntryKind::Workflow => ensure!(value["nodes"].is_array(), msg("error.no_nodes")),
+        EntryKind::Table => ensure!(value["rows"].is_array(), msg("error.no_rows")),
+        _ => bail!(msg("error.entry")),
+    }
+    Ok(())
+}
+
+fn read_snapshot(root: &Path, rel: &str, kind: EntryKind) -> Result<Value> {
+    let file = fs::File::open(asset_path(root, rel)?)?;
+    let value = serde_json::from_reader(std::io::BufReader::new(file))?;
+    validate_snapshot(kind, &value)?;
+    Ok(value)
+}
+
+pub fn validate_assets(db: &Connection, root: &Path) -> Result<()> {
+    let mut refs = db.prepare(
+        "SELECT asset FROM entries WHERE asset IS NOT NULL
+         UNION SELECT asset FROM entry_revisions
+         UNION SELECT asset FROM joplin_items WHERE asset IS NOT NULL
+         UNION SELECT archive FROM joplin_imports",
+    )?;
+    for relative in refs.query_map([], |row| row.get::<_, String>(0))? {
+        let relative = relative?;
+        ensure!(
+            asset_path(root, &relative)? == root.join(relative),
+            msg("error.asset_path")
+        );
+    }
+    let mut skills = db.prepare("SELECT title, asset FROM entries WHERE kind='skill'")?;
+    for skill in skills.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })? {
+        let (title, asset) = skill?;
+        ensure!(
+            asset.is_some_and(|p| root
+                .join(p)
+                .join("SKILL.md")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())),
+            msg_fmt("error.skill_file", &[("title", &title)])
+        );
+    }
+    Ok(())
+}
+
 pub fn asset_path(root: &Path, relative: &str) -> Result<PathBuf> {
     let files_root = root.join("files").canonicalize()?;
     let path = root.join(relative).canonicalize()?;
@@ -1449,8 +1642,9 @@ fn move_entries_tx(tx: &Transaction<'_>, ids: &[i64], section: i64) -> Result<()
             msg("error.entry")
         );
         tx.execute(
-            "UPDATE drafts SET section = ? WHERE slot = ?",
-            params![section, format!("edit/{id}")],
+            "UPDATE drafts SET section = ?1, origin=(SELECT token || ':' || edit_version FROM entries WHERE id=?2)
+             WHERE slot='edit/' || ?2 AND origin=(SELECT token || ':' || (edit_version-1) FROM entries WHERE id=?2)",
+            params![section, id],
         )?;
     }
     Ok(())
@@ -1489,19 +1683,14 @@ fn delete_entries_tx(tx: &Transaction<'_>, ids: &[i64]) -> Result<DeleteCleanup>
         };
         cleanup.deleted_ids.push(id);
         if EntryKind::from_db_str(&kind_str) == EntryKind::Credential {
-            tx.execute(
-                "INSERT OR IGNORE INTO pending_secret_deletions VALUES (?)",
-                [&token],
-            )?;
-            cleanup.secret_tokens.push(token);
+            cleanup
+                .secret_tokens
+                .extend(crate::keyring::detach(tx, &token)?);
             let mut stmt = tx.prepare("SELECT token FROM credential_secrets WHERE entry_id=?")?;
             for row in stmt.query_map([id], |r| r.get::<_, String>(0))? {
-                let extra = row?;
-                tx.execute(
-                    "INSERT OR IGNORE INTO pending_secret_deletions VALUES(?)",
-                    [&extra],
-                )?;
-                cleanup.secret_tokens.push(extra);
+                cleanup
+                    .secret_tokens
+                    .extend(crate::keyring::detach(tx, &row?)?);
             }
         }
         if let Some(rel) = asset {
@@ -1560,16 +1749,52 @@ fn joplin_attachment_filename(title: &str, raw_props: &str) -> String {
         .unwrap_or_else(|| title.to_owned())
 }
 
-pub fn parse_tags_input(raw: &str) -> Vec<String> {
-    let items: Vec<String> = raw
-        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
-        .map(str::to_owned)
-        .collect();
-    normalize_tags(&items)
+pub fn parse_tags_input(mut raw: &str) -> Vec<String> {
+    let separator = |c: char| c == ',' || c == ';' || c.is_whitespace();
+    let mut tags = Vec::new();
+    let mut seen = HashSet::new();
+    loop {
+        raw = raw.trim_start_matches(separator);
+        if raw.is_empty() {
+            break;
+        }
+        let quoted = raw
+            .starts_with('"')
+            .then(|| {
+                let mut reader = serde_json::Deserializer::from_str(raw).into_iter::<String>();
+                let value = reader.next()?.ok()?;
+                Some((value, reader.byte_offset()))
+            })
+            .flatten();
+        let tag = if let Some((text, used)) = quoted {
+            raw = &raw[used..];
+            text
+        } else {
+            let (item, rest) = raw.split_at(raw.find(separator).unwrap_or(raw.len()));
+            raw = rest;
+            item.trim_start_matches('#').to_owned()
+        };
+        if !tag.trim().is_empty() && seen.insert(tag.to_lowercase()) {
+            tags.push(tag);
+        }
+    }
+    tags
 }
 
 pub fn format_tags_input(tags: &[String]) -> String {
-    tags.join(", ")
+    tags.iter()
+        .map(|tag| {
+            if tag.starts_with('#')
+                || tag.contains(['"', ',', ';', '\\'])
+                || tag.contains(char::is_whitespace)
+            {
+                serde_json::to_string(tag).unwrap_or_else(|_| tag.clone())
+            } else {
+                tag.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn normalize_tags(tags: &[String]) -> Vec<String> {
@@ -1738,6 +1963,16 @@ fn migrate(db: &mut Connection, root: &Path, version: i32) -> Result<()> {
     for (table, column, sql) in [
         (
             "entries",
+            "edit_version",
+            "ALTER TABLE entries ADD COLUMN edit_version INTEGER NOT NULL DEFAULT 0",
+        ),
+        (
+            "drafts",
+            "origin",
+            "ALTER TABLE drafts ADD COLUMN origin TEXT",
+        ),
+        (
+            "entries",
             "trashed_at",
             "ALTER TABLE entries ADD COLUMN trashed_at INTEGER",
         ),
@@ -1771,7 +2006,45 @@ fn migrate(db: &mut Connection, root: &Path, version: i32) -> Result<()> {
     crate::workspace::migrate(&tx)?;
     crate::vault::migrate(&tx)?;
     crate::projects::migrate(&tx)?;
+    crate::keyring::migrate(&tx)?;
+    tx.execute_batch(
+        "UPDATE drafts SET origin=(SELECT token || ':' || edit_version FROM entries
+         WHERE 'edit/' || id = drafts.slot) WHERE origin IS NULL AND slot LIKE 'edit/%';
+         CREATE TRIGGER IF NOT EXISTS edit_entry AFTER UPDATE OF section,title,body,kind,fields,source ON entries
+         BEGIN
+             UPDATE entries SET edit_version=edit_version+1 WHERE id=NEW.id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS edit_tag_added AFTER INSERT ON entry_tags
+         BEGIN
+             UPDATE entries SET edit_version=edit_version+1 WHERE id=NEW.entry_id;
+         END;
+         CREATE TRIGGER IF NOT EXISTS edit_tag_removed AFTER DELETE ON entry_tags
+         BEGIN
+             UPDATE entries SET edit_version=edit_version+1 WHERE id=OLD.entry_id;
+         END;"
+    )?;
     if version >= 5 {
+        // Earlier vault imports indexed only the login. Rebuild public fields without reading vault_items.
+        let mut cards=tx.prepare(
+            "SELECT id,title,body,fields FROM entries WHERE kind='credential' AND json_valid(fields)"
+        )?;
+        let mut rows = cards.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            let raw: String = row.get(3)?;
+            if let Ok(fields) = serde_json::from_str::<EntryFields>(&raw) {
+                let body = fields.search_text(&row.get::<_, String>(2)?);
+                upsert_fts_row(
+                    &tx,
+                    id,
+                    &row.get::<_, String>(1)?,
+                    &body,
+                    &load_entry_tags(&tx, id)?,
+                )?;
+            }
+        }
+        drop(rows);
+        drop(cards);
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         return Ok(tx.commit()?);
     }
@@ -2511,6 +2784,9 @@ mod tests {
         let text = lib.save_text(None, 1, EntryKind::Prompt, "Первый", "Текст", &[])?;
         let slot = draft_slot(Some(text), EntryKind::Prompt);
         lib.keep_draft(&Draft {
+            origin: Some(lib.entry_detail(text)?.unwrap().origin),
+            lock: None,
+            conflict: false,
             id: Some(text),
             section: 1,
             kind: EntryKind::Note,
@@ -2952,6 +3228,9 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let mut lib = Library::open(dir.path())?;
         let mut d = Draft {
+            origin: None,
+            lock: None,
+            conflict: false,
             id: None,
             section: 1,
             kind: EntryKind::Bookmark,
@@ -2994,5 +3273,131 @@ mod tests {
         let card = lib.save_entry(&d)?;
         assert!(lib.search_ids("operator")?.contains(&card));
         Ok(())
+    }
+
+    #[test]
+    fn schema_nine_upgrade_keeps_drafts_entries_and_keyring_links() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let id = lib.save_text(None, 1, EntryKind::Credential, "name", "saved", &[])?;
+        let token = lib.entry_detail(id)?.unwrap().summary.token;
+        lib.db.execute(
+            "UPDATE entries SET fields=? WHERE id=?",
+            params![r#"{"url":"https://example.test/legacycard"}"#, id],
+        )?;
+        assert!(lib.search_ids("legacycard")?.is_empty());
+        lib.db.execute_batch(
+            "DROP TRIGGER edit_entry;
+            DROP TRIGGER edit_tag_added;
+            DROP TRIGGER edit_tag_removed;
+            DROP TABLE keyring_slots;
+            ALTER TABLE entries DROP COLUMN edit_version;
+            ALTER TABLE drafts DROP COLUMN origin;
+            PRAGMA user_version=9;",
+        )?;
+        lib.db.execute("INSERT INTO drafts(slot,section,kind,title,body) VALUES(?,1,'credential','name','draft')",[format!("edit/{id}")])?;
+        drop(lib);
+        let lib = Library::open(dir.path())?;
+        let saved = lib.entry_detail(id)?.unwrap();
+        let draft = lib.draft(&format!("edit/{id}"))?.unwrap();
+        assert_eq!(draft.body, "draft");
+        assert_eq!(draft.origin, Some(saved.origin));
+        assert_eq!(saved.body, "saved");
+        assert!(lib.search_ids("legacycard")?.contains(&id));
+        assert_eq!(lib.keyring_slot(&token)?, (token, false));
+        assert!(lib.source.reopen().is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_draft_cannot_overwrite_an_edit_or_reused_id() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut a = Library::open(dir.path())?;
+        let id = a.save_text(None, 1, EntryKind::Snippet, "one", "first", &[])?;
+        let mut b = Library::open(dir.path())?;
+        let mut d = Draft {
+            id: Some(id),
+            origin: Some(b.entry_detail(id)?.unwrap().origin),
+            section: 1,
+            kind: EntryKind::Snippet,
+            title: "stale".into(),
+            body: "mine".into(),
+            tags: String::new(),
+            fields: Default::default(),
+            dirty_since: None,
+            restored: false,
+            lock: None,
+            conflict: false,
+        };
+        a.save_text(Some(id), 1, EntryKind::Snippet, "one", "changed", &[])?;
+        assert!(b.save_entry(&d).is_err());
+        assert_eq!(a.full_entry_text(id)?.unwrap(), "changed");
+        a.trash_entries(&[id])?;
+        a.purge_trash(&[id])?;
+        let new = a.save_text(None, 1, EntryKind::Snippet, "two", "second", &[])?;
+        assert_eq!(id, new);
+        assert!(b.save_entry(&d).is_err());
+        d.conflict = true;
+        let copy = b.save_conflict_copy(&d)?;
+        assert_eq!(a.full_entry_text(copy)?.unwrap(), "mine");
+        assert_eq!(a.full_entry_text(new)?.unwrap(), "second");
+        Ok(())
+    }
+
+    #[test]
+    fn refresh_repairs_missing_snapshot_and_refuses_unreadable_history() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        for (kind, key, source) in [
+            (EntryKind::Workflow, "nodes", "wf"),
+            (EntryKind::Table, "rows", "table"),
+        ] {
+            let value = serde_json::json!({(key):[]});
+            let (id, _) = lib.snapshot(1, kind, source, "one", &value)?;
+            let file = || -> Result<PathBuf> {
+                Ok(lib
+                    .root
+                    .join(lib.entry_detail(id)?.unwrap().summary.asset.unwrap()))
+            };
+            let old = file()?;
+            fs::write(&old, "{")?;
+            assert!(lib.snapshot(1, kind, source, "bad", &value).is_err());
+            assert_eq!(lib.entry_detail(id)?.unwrap().summary.title, "one");
+            fs::remove_file(old)?;
+            lib.snapshot(1, kind, source, "two", &value)?;
+            assert!(lib.entry_revisions(id)?.is_empty());
+            lib.backup_to_archive(&dir.path().join("ok.tar.gz"))?;
+            let old = lib
+                .root
+                .join(lib.entry_detail(id)?.unwrap().summary.asset.unwrap());
+            lib.snapshot(1, kind, source, "three", &value)?;
+            let rev = lib.entry_revisions(id)?[0].id;
+            for broken in ["{", "{}", r#"{"nodes":false,"rows":null}"#] {
+                fs::write(&old, broken)?;
+                assert!(lib.restore_version(id, rev).is_err());
+                assert_eq!(lib.entry_detail(id)?.unwrap().summary.title, "three");
+                assert_eq!(lib.entry_revisions(id)?[0].id, rev);
+            }
+            fs::write(old, serde_json::to_string(&value)?)?;
+            lib.restore_version(id, rev)?;
+            assert_eq!(lib.entry_detail(id)?.unwrap().summary.title, "two");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tags_roundtrip_preserves_literal_separators_and_quotes() {
+        let tags = vec![
+            "Home Lab".into(),
+            "one,two".into(),
+            "#tag".into(),
+            "semi;colon".into(),
+            r#"x"y\z"#.into(),
+        ];
+        assert_eq!(parse_tags_input(&format_tags_input(&tags)), tags);
+        assert_eq!(
+            parse_tags_input(" #dev  #OPS,Dev;tools"),
+            ["dev", "OPS", "tools"]
+        );
     }
 }

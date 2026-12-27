@@ -1,8 +1,9 @@
 use crate::{
     app::{config_file, write_atomic, App},
+    collections::BackupJob,
     desktop,
     i18n::{msg, msg_fmt, tr},
-    library::{unix_now, Library},
+    library::{unix_now, LibrarySource},
 };
 use anyhow::{ensure, Context, Result};
 use eframe::egui;
@@ -55,9 +56,23 @@ fn digest(path: &Path) -> Result<[u8; 32]> {
 fn verify(path: &Path, expected: Option<[u8; 32]>) -> Result<[u8; 32]> {
     let hash = digest(path)?;
     ensure!(expected.is_none_or(|h| h == hash), msg("bk.changed"));
+    test_restore(path)?;
+    Ok(hash)
+}
+
+pub fn test_restore(path: &Path) -> Result<()> {
     let scratch = tempfile::tempdir()?;
     crate::collections::restore_temp(path, scratch.path())?;
-    Ok(hash)
+    Ok(())
+}
+
+pub fn check_manual(path: &Path) -> Result<String> {
+    ensure!(
+        path.symlink_metadata()?.is_file(),
+        msg("error.archive_path")
+    );
+    test_restore(path)?;
+    verified_message(path)
 }
 fn retained(records: &[Receipt], p: Policy) -> BTreeSet<i64> {
     let mut weeks = BTreeSet::new();
@@ -79,7 +94,7 @@ fn retained(records: &[Receipt], p: Policy) -> BTreeSet<i64> {
     keep
 }
 fn process(
-    root: &Path,
+    source: &LibrarySource,
     folder: &Path,
     p: Policy,
     index: &Path,
@@ -87,9 +102,12 @@ fn process(
     check_only: bool,
 ) -> Result<String> {
     ensure!(
-        folder.is_dir() && !folder.canonicalize()?.starts_with(root),
+        folder.is_dir() && !folder.canonicalize()?.starts_with(&source.root),
         msg("error.backup_location")
     );
+    if !check_only {
+        source.verify()?;
+    }
     let mut records: Vec<Receipt> = if index.try_exists()? {
         serde_json::from_slice(&fs::read(index)?)?
     } else {
@@ -112,9 +130,10 @@ fn process(
             digest: [0; 32],
         };
         let path = r.path(folder);
-        let lib = Library::open(root.parent().context(msg("error.folder"))?)?;
+        let lib = source.reopen()?;
         lib.write_archive(&path, false)?;
         r.digest = verify(&path, None)?;
+        source.verify()?;
         records.push(r);
         records.sort_by_key(|r| r.day);
         write_atomic(index, &serde_json::to_vec(&records)?)?;
@@ -130,11 +149,16 @@ fn process(
                 continue;
             }
             ensure!(digest(&file)? == r.digest, msg("bk.changed"));
+            source.verify()?;
             fs::remove_file(file)?;
         }
         write_atomic(index, &serde_json::to_vec(&saved)?)?;
         path
     };
+    verified_message(&path)
+}
+
+fn verified_message(path: &Path) -> Result<String> {
     Ok(msg_fmt(
         "bk.ok",
         &[
@@ -151,6 +175,7 @@ pub fn start(app: &mut App, ctx: &egui::Context, check_only: bool) {
         return;
     }
     let Some(lib) = &app.library else { return };
+    let source = lib.source.clone();
     let root = lib.root.clone();
     let Some(folder) = app.desk.settings.backups.get(&root).cloned() else {
         return;
@@ -165,26 +190,22 @@ pub fn start(app: &mut App, ctx: &egui::Context, check_only: bool) {
     let notify = app.desk.settings.notifications;
     let (tx, rx) = mpsc::channel();
     app.export_job = Some(rx);
-    app.manager.managed = true;
+    let day = unix_now() / 86400;
+    app.manager.backup = Some(if check_only {
+        BackupJob::Check
+    } else {
+        BackupJob::Daily(day)
+    });
     let ctx = ctx.clone();
     std::thread::spawn(move || {
-        let result = process(
-            &root,
-            &folder,
-            policy,
-            &index,
-            unix_now() / 86400,
-            check_only,
-        );
+        let result = process(&source, &folder, policy, &index, day, check_only);
         let k = if result.is_err() {
             "bk.error"
         } else {
             "bk.verified"
         };
-        if let Some(parent) = root.parent() {
-            if let Ok(lib) = Library::open(parent) {
-                let _ = crate::projects::record(&lib.db, k, None);
-            }
+        if let Ok(lib) = source.reopen() {
+            let _ = crate::projects::record(&lib.db, k, None);
         }
         if notify {
             desktop::notify(msg(k));
@@ -208,6 +229,28 @@ pub fn options(app: &mut App, root: &Path, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::Library;
+    #[test]
+    fn manual_check_preserves_existing_backup_on_failed_restore() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let lib = Library::open(tmp.path())?;
+        let path = tmp.path().join("manual.tar.gz");
+        lib.backup_to_archive(&path)?;
+        let original = fs::read(&path)?;
+        check_manual(&path)?;
+
+        // The SQLite snapshot can be written, but restore must catch the orphaned reference.
+        lib.db
+            .execute_batch("PRAGMA foreign_keys = OFF; INSERT INTO pinned(entry) VALUES (999);")?;
+        assert!(lib.backup_to_archive(&path).is_err());
+        assert_eq!(fs::read(&path)?, original);
+        check_manual(&path)?;
+        fs::write(&path, &original[..original.len() - 1])?;
+        assert!(check_manual(&path).is_err());
+        assert_eq!(fs::read(&path)?, original[..original.len() - 1]);
+        Ok(())
+    }
+
     #[test]
     fn keeps_calendar_buckets() {
         let records: Vec<_> = (20000..20130)
@@ -225,7 +268,7 @@ mod tests {
     #[test]
     fn never_prune_manual_or_modified_copies() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let root = Library::open(tmp.path())?.root;
+        let root = Library::open(tmp.path())?.source;
         let f = tmp.path().join("auto");
         fs::create_dir(&f)?;
         let manual = f.join("WorkStash-auto-0-0000000000000000.tar.gz");
@@ -250,6 +293,35 @@ mod tests {
         assert!(run(2, true).is_err());
         assert!(run(3, false).is_err());
         assert!(file.exists() && manual.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_replaced_library_never_rotates_backups() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut lib = Library::open(temp.path())?;
+        lib.save_text(None, 1, crate::model::EntryKind::Note, "saved", "keep", &[])?;
+        let folder = temp.path().join("auto");
+        fs::create_dir(&folder)?;
+        let index = temp.path().join("index");
+        let p = Policy {
+            daily: 1,
+            weekly: 0,
+            monthly: 0,
+        };
+        let run = |day| process(&lib.source, &folder, p, &index, day, false);
+        run(1)?;
+        let original = fs::read(&index)?;
+        let archive = serde_json::from_slice::<Vec<Receipt>>(&original)?[0].path(&folder);
+        fs::rename(&lib.root, temp.path().join("moved"))?;
+        assert!(run(2).is_err());
+        assert!(!lib.root.exists());
+        let replacement = Library::open(temp.path())?;
+        assert!(run(3).is_err());
+        assert!(replacement.entry_summaries()?.is_empty());
+        assert_eq!(fs::read(index)?, original);
+        assert_eq!(fs::read_dir(&folder)?.count(), 1);
+        test_restore(&archive)?;
         Ok(())
     }
 }

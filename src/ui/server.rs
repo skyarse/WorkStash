@@ -53,7 +53,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 ui.disable();
                 app.secret_jobs.push(SecretTask::LoadN8nProfile {
                     profile_id: profile.id,
-                    rx: desktop::read_secret_async(token, ctx.clone()),
+                    rx: desktop::read_secret_async(
+                        app.library.as_ref().unwrap().source.clone(),
+                        token,
+                        ctx.clone(),
+                    ),
                 });
             }
         }
@@ -201,11 +205,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 })
                                 .clicked()
                             {
-                                chosen = Some(row.id.clone());
+                                chosen = Some((row.id.clone(), row.source_url.clone()));
                             }
                         }
                     });
-                if let Some(id) = chosen {
+                if let Some((id, source)) = chosen {
+                    p.expected = app
+                        .entries
+                        .iter()
+                        .find(|e| e.source.as_deref() == Some(&source))
+                        .map(|e| e.token.clone());
                     p.destination = scope_section;
                     if let Err(e) = p.start(Some(id), ctx.clone()) {
                         error_msg = Some(format!("{e:#}"));

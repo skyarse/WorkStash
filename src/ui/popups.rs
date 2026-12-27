@@ -110,6 +110,16 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     app.panel = None;
                     app.start_picker(Picker::BackupLibrary, ctx);
                 }
+                if ui
+                    .add_enabled(
+                        app.picker_job.is_none() && app.export_job.is_none(),
+                        egui::Button::new(tr(lang, "bk.manual")),
+                    )
+                    .clicked()
+                {
+                    app.panel = None;
+                    app.start_picker(Picker::VerifyBackup, ctx);
+                }
                 ui.label(RichText::new(tr(lang, "popup.backup_note")).small().weak());
             }
         }

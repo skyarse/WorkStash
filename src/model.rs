@@ -208,6 +208,7 @@ pub struct EntryRevision {
 
 #[derive(Clone, Debug)]
 pub struct EntryDetail {
+    pub origin: String,
     pub related: Vec<i64>,
     pub fields: EntryFields,
     pub secrets: Vec<(String, String)>,
@@ -229,6 +230,7 @@ pub struct N8nProfile {
 
 #[derive(Clone, Debug)]
 pub struct DraftRecord {
+    pub origin: Option<String>,
     pub fields: EntryFields,
     pub section: i64,
     pub kind: EntryKind,
@@ -238,6 +240,9 @@ pub struct DraftRecord {
 }
 
 pub struct Draft {
+    pub origin: Option<String>,
+    pub lock: Option<std::fs::File>,
+    pub conflict: bool,
     pub fields: EntryFields,
     pub id: Option<i64>,
     pub section: i64,
@@ -262,6 +267,23 @@ pub struct EntryFields {
     pub purpose: String,
     pub state: String,
     pub language: String,
+}
+
+impl EntryFields {
+    pub fn search_text(&self, body: &str) -> String {
+        [
+            body,
+            &self.url,
+            &self.login,
+            &self.language,
+            &self.host,
+            &self.port,
+            &self.os,
+            &self.purpose,
+            &self.state,
+        ]
+        .join("\n")
+    }
 }
 
 pub fn web_url(input: &str) -> anyhow::Result<url::Url> {

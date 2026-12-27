@@ -1,18 +1,20 @@
 use crate::{
     app::{config_file, write_atomic, App},
     catalog::Scope,
-    i18n::tr,
+    i18n::{msg, tr},
     model::EntryKind,
     workspace::Workspace,
 };
+use anyhow::{Context, Result};
 use eframe::egui::{self, Color32};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Layout {
     pub tabs: Vec<i64>,
@@ -56,37 +58,127 @@ pub struct Desk {
     pub layout: Layout,
     pub last_style: Option<bool>,
     pub live: bool,
+    baseline: Value,
 }
+// Merge just the fields changed by this window. Lists are ordered settings, so replace them as a unit.
+fn merge_changes(old: &Value, current: &Value, latest: &mut Value) {
+    if old == current {
+        return;
+    }
+    let Some(fields) = current.as_object() else {
+        *latest = current.clone();
+        return;
+    };
+    if !latest.is_object() {
+        *latest = current.clone();
+        return;
+    }
+    let dest = latest.as_object_mut().unwrap();
+    if let Some(previous) = old.as_object() {
+        for key in previous.keys() {
+            if !fields.contains_key(key) {
+                dest.remove(key);
+            }
+        }
+    }
+    for (key, value) in fields {
+        if old.get(key) == Some(value) {
+            continue;
+        }
+        let entry = dest.entry(key).or_insert(Value::Null);
+        merge_changes(&old[key], value, entry);
+    }
+}
+
 impl Desk {
     pub fn enabled(&self, module: &str) -> bool {
         !self.settings.disabled.contains(module)
     }
-    pub fn start(&mut self) {
-        self.live = true;
-        self.settings = config_file()
-            .and_then(|p| fs::read(p.with_file_name("workspace.json")).ok())
-            .and_then(|b| serde_json::from_slice(&b).ok())
-            .unwrap_or_default();
+    pub fn start(&mut self) -> Result<()> {
+        let path = config_file()
+            .context(msg("error.config"))?
+            .with_file_name("workspace.json");
+        self.start_at(&path)
+    }
+
+    fn start_at(&mut self, path: &Path) -> Result<()> {
+        self.settings = if path.try_exists()? {
+            serde_json::from_slice(&fs::read(path)?)?
+        } else {
+            Settings::default()
+        };
         if !matches!(self.settings.jump_key.as_str(), "G" | "J") {
             self.settings.jump_key = "K".into();
         }
+        self.baseline = serde_json::to_value(&self.settings)?;
+        self.live = true;
+        Ok(())
     }
-    pub fn save(&mut self, root: Option<&PathBuf>, w: &Workspace) {
+
+    pub fn save(&mut self, root: Option<&PathBuf>, w: &Workspace) -> Result<()> {
         if !self.live {
-            return;
+            return Ok(());
         }
         if let Some(root) = root {
             self.layout.tabs = w.tabs.clone();
             self.layout.collapsed = w.collapsed.clone();
             self.settings
                 .layouts
-                .insert(root.clone(), std::mem::take(&mut self.layout));
+                .insert(root.clone(), self.layout.clone());
         }
-        if let Some(path) = config_file() {
-            if let Ok(bytes) = serde_json::to_vec(&self.settings) {
-                let _ = write_atomic(&path.with_file_name("workspace.json"), &bytes);
+        let path = config_file()
+            .context(msg("error.config"))?
+            .with_file_name("workspace.json");
+        self.save_at(&path).context(msg("error.workspace_save"))
+    }
+
+    fn save_at(&mut self, path: &Path) -> Result<()> {
+        let current = serde_json::to_value(&self.settings)?;
+        if current == self.baseline {
+            return Ok(());
+        }
+        let parent = path.parent().context(msg("error.config"))?;
+        fs::create_dir_all(parent)?;
+        // Atomic replacement changes the inode of workspace.json. Lock its stable parent instead.
+        let guard = fs::File::open(parent)?;
+        guard.lock()?;
+        let mut latest = if path.try_exists()? {
+            let bytes = fs::read(path)?;
+            serde_json::from_slice::<Settings>(&bytes)?;
+            serde_json::from_slice(&bytes)?
+        } else {
+            self.baseline.clone()
+        };
+        // Two windows may have opened a library before either saved its default settings.
+        let mut baseline = self.baseline.clone();
+        for (group, default) in [
+            ("layouts", serde_json::to_value(Layout::default())?),
+            (
+                "retention",
+                serde_json::to_value(crate::backups::Policy::default())?,
+            ),
+            (
+                "github",
+                serde_json::to_value(crate::github::Account::default())?,
+            ),
+            (
+                "schedules",
+                serde_json::to_value(crate::schedule::Plan::default())?,
+            ),
+        ] {
+            if let Some(entries) = current[group].as_object() {
+                for key in entries.keys() {
+                    if baseline[group].get(key).is_none() && latest[group].get(key).is_some() {
+                        baseline[group][key] = default.clone();
+                    }
+                }
             }
         }
+        merge_changes(&baseline, &current, &mut latest);
+        serde_json::from_value::<Settings>(latest.clone())?;
+        write_atomic(path, &serde_json::to_vec(&latest)?)?;
+        self.baseline = current;
+        Ok(())
     }
     pub fn appearance(&mut self, ctx: &egui::Context) {
         if !self.live {
@@ -398,5 +490,45 @@ pub fn kind_key(k: EntryKind) -> &'static str {
         EntryKind::Prompt | EntryKind::Skill => "kind.prompt",
         EntryKind::Workflow | EntryKind::Table => "kind.workflow",
         _ => "",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stale_window_merges_changes_and_preserves_a_new_backup_policy() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("workspace.json");
+        let root = dir.path().join("library");
+        let mut a = Desk::default();
+        let mut b = Desk::default();
+        a.start_at(&path)?;
+        b.start_at(&path)?;
+        a.settings
+            .backups
+            .insert(root.clone(), dir.path().join("archives"));
+        a.settings
+            .layouts
+            .entry(root.clone())
+            .or_default()
+            .tabs
+            .push(17);
+        a.save_at(&path)?;
+        let original = fs::read(&path)?;
+        b.save_at(&path)?;
+        assert_eq!(fs::read(&path)?, original);
+        b.settings.compact = true;
+        b.settings.layouts.entry(root.clone()).or_default().manual = true;
+        b.save_at(&path)?;
+        let latest: Settings = serde_json::from_slice(&fs::read(&path)?)?;
+        assert!(latest.compact && latest.backups.contains_key(&root));
+        assert_eq!(latest.layouts[&root].tabs, [17]);
+        assert!(latest.layouts[&root].manual);
+        fs::write(&path, "{")?;
+        b.settings.compact = false;
+        assert!(b.save_at(&path).is_err());
+        assert_eq!(fs::read(&path)?, b"{");
+        Ok(())
     }
 }

@@ -291,6 +291,9 @@ fn show_toolbar(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) -> bool {
     if open_editor {
         let detail = app.selected_detail.as_ref().unwrap();
         let draft = Draft {
+            origin: Some(detail.origin.clone()),
+            lock: None,
+            conflict: false,
             fields: detail.fields.clone(),
             id: Some(id),
             section,

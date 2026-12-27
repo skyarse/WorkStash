@@ -156,6 +156,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             {
                 app.secret_jobs
                     .push(SecretTask::SaveCredential(desktop::store_secret_async(
+                        Some(app.library.as_ref().unwrap().source.clone()),
                         token.clone(),
                         app.secret.clone(),
                         ctx.clone(),
@@ -164,7 +165,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             if ui.button(tr(lang, "details.copy_secret")).clicked() {
                 app.secret_jobs.push(SecretTask::CopyCredential(
                     token.clone(),
-                    desktop::read_secret_async(token.clone(), ctx.clone()),
+                    desktop::read_secret_async(
+                        app.library.as_ref().unwrap().source.clone(),
+                        token.clone(),
+                        ctx.clone(),
+                    ),
                 ));
             }
             if state.selected.is_some() && ui.small_button(tr(lang, "access.remove")).clicked() {
@@ -186,8 +191,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
         let result = if add {
             lib.add_secret(id, &state.name).map(Some)
         } else if let Some(token) = state.selected.clone() {
-            lib.remove_secret(id, &token).map(|()| {
-                app.queue_deletion(vec![token], ctx);
+            lib.remove_secret(id, &token).map(|slot| {
+                app.queue_deletion(slot.into_iter().collect(), ctx);
                 None
             })
         } else {

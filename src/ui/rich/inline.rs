@@ -209,8 +209,9 @@ impl Inline {
     fn read(&mut self, mut text: &str, style: Style, depth: u8) {
         // Avoid rescanning the tail for every unmatched opening tag.
         let mut unmatched = std::collections::HashSet::new();
+        let mut escaped = false;
         while !text.is_empty() {
-            if depth < 12 && matches!(text.as_bytes()[0], b'<' | b'*' | b'~' | b'`') {
+            if !escaped && depth < 12 && matches!(text.as_bytes()[0], b'<' | b'*' | b'~' | b'`') {
                 if let Some((inner, styled, rest)) = span(text, style, &mut unmatched) {
                     if text.starts_with('`') {
                         self.plain.push_str(inner);
@@ -223,6 +224,7 @@ impl Inline {
                 }
             }
             let ch = text.chars().next().unwrap();
+            escaped = ch == '\\' && !escaped;
             self.plain.push(ch);
             self.styles.push(style);
             text = &text[ch.len_utf8()..];
@@ -331,7 +333,23 @@ fn span<'a>(
                 unmatched.insert(end);
                 None
             })?;
-            if inner.is_empty() || (start == "*" && inner.starts_with(' ')) {
+            if inner.is_empty()
+                || (matches!(start, "*" | "**" | "~~")
+                    && (inner.starts_with(char::is_whitespace)
+                        || inner.ends_with(char::is_whitespace)
+                        || inner
+                            .as_bytes()
+                            .iter()
+                            .rev()
+                            .take_while(|&&b| b == b'\\')
+                            .count()
+                            % 2
+                            == 1
+                        || (start == "*"
+                            && inner.starts_with('.')
+                            && !rest.starts_with(char::is_whitespace)
+                            && !rest.is_empty())))
+            {
                 return None;
             }
             let mut styled = style;
@@ -340,4 +358,22 @@ fn span<'a>(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_masks_and_escaped_stars_survive_visual_edits() {
+        for raw in ["Files: *.rs and *.toml", "a * b * c", r"\*literal\*"] {
+            let mut doc = Inline::parse(raw);
+            assert_eq!(doc.plain, raw);
+            doc.update(format!("{raw}!"), None);
+            assert_eq!(doc.markdown(), format!("{raw}!"));
+        }
+        let doc = Inline::parse("*.rs and *italic*");
+        assert_eq!(doc.plain, "*.rs and italic");
+        assert!(doc.styles.last().unwrap().italic);
+    }
 }

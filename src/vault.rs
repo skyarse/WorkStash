@@ -281,7 +281,7 @@ pub fn gate(app: &mut App, ctx: &egui::Context) -> bool {
 fn lock(app: &mut App) {
     app.runner = None;
     app.schedule.cancel();
-    app.board.github = Default::default();
+    app.board.github.lock();
     app.vault.key = None;
     if let Some(server) = &mut app.server {
         server.key = Default::default();
@@ -446,18 +446,20 @@ pub fn import(app: &mut App, path: &Path) -> Result<()> {
         let url = crate::model::web_url(url)
             .map(|x| x.to_string())
             .unwrap_or_default();
-        let fields = serde_json::to_string(&crate::model::EntryFields {
+        let fields = crate::model::EntryFields {
             login: user.into(),
             url,
             ..Default::default()
-        })?;
+        };
+        let indexed = fields.search_text("");
+        let fields = serde_json::to_string(&fields)?;
         let (id,token):(i64,String)=tx.query_row("INSERT INTO entries(section,kind,title,fields,created_at,updated_at) VALUES(?1,'credential',?2,?3,?4,?4) RETURNING id,token",params![section,name,fields,unix_now()],|r|Ok((r.get(0)?,r.get(1)?)))?;
         store(&tx, k, id, &token, false, password)?;
         let tags = crate::library::parse_tags_input(
             &group.split_whitespace().collect::<Vec<_>>().join("-"),
         );
         crate::library::replace_entry_tags_tx(&tx, id, &tags)?;
-        crate::library::upsert_fts_row(&tx, id, name, user, &tags)?;
+        crate::library::upsert_fts_row(&tx, id, name, &indexed, &tags)?;
         n += 1;
         Ok(())
     };
@@ -546,13 +548,24 @@ mod tests {
         let p = dir.path().join("accounts.csv");
         std::fs::write(
             &p,
-            "Title,Username,Password,URL,Group\na,x,fictional_test_value,,ops\nb,y,fictional_test_value,,ops\n",
+            "Title,Username,Password,URL,Group\na,x,fictional_test_value,https://example.org/needle,ops\nb,y,fictional_test_value,,ops\n",
         )?;
         import(&mut app, &p)?;
         let db = &app.library.as_ref().unwrap();
         assert!(db.search_ids("fictional_test_value")?.is_empty());
+        assert_eq!(db.search_ids("needle")?.len(), 1);
         assert_eq!(duplicates(&db.db, &k)?.len(), 2);
         assert!(app.entries.iter().all(|e| e.tags == ["ops"]));
+        let archive = dir.path().join("vault.tar.gz");
+        db.backup_to_archive(&archive)?;
+        let dest = crate::collections::restore_temp(&archive, dir.path())?;
+        let copy = Library::open(dest.path())?;
+        let token = &app.entries[0].token;
+        copy.write_secret(token, |slot| {
+            assert_ne!(slot, token);
+            Ok(())
+        })?;
+        assert_eq!(duplicates(&copy.db, &k)?.len(), 2);
         let mut v = Vault::load(db)?;
         assert!(v.locked());
         assert!(v

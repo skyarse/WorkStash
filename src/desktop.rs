@@ -39,6 +39,7 @@ pub enum Picker {
     Html(i64),
     ExportSkill(i64),
     BackupLibrary,
+    VerifyBackup,
     ExportEntry { id: i64, default_name: String },
 }
 
@@ -65,6 +66,10 @@ pub fn choose_async(picker: Picker, ctx: egui::Context) -> mpsc::Receiver<Option
                 )
                 .pick_file(),
             Picker::ExportSkill(_) => dialog.set_title(msg("picker.skill")).pick_folder(),
+            Picker::VerifyBackup => dialog
+                .set_title(msg("bk.manual"))
+                .add_filter(msg("picker.tar_filter"), &["gz", "tgz"])
+                .pick_file(),
             Picker::BackupLibrary => dialog
                 .set_title(msg("picker.backup"))
                 .set_file_name("WorkStash-backup.tar.gz")
@@ -106,13 +111,19 @@ pub fn open_in_file_manager(path: &Path) -> Result<()> {
 const MAX_CLIPBOARD_CHECK_BYTES: u64 = 1024 * 1024;
 
 pub fn store_secret_async(
+    source: Option<crate::library::LibrarySource>,
     token: String,
     secret: Zeroizing<String>,
     ctx: egui::Context,
 ) -> mpsc::Receiver<Result<()>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let res = store_secret_blocking(&token, &secret);
+        let res = match source {
+            Some(source) => source.reopen().and_then(|lib| {
+                lib.write_secret(&token, |slot| store_secret_blocking(slot, &secret))
+            }),
+            None => store_secret_blocking(&token, &secret),
+        };
         let _ = tx.send(res);
         ctx.request_repaint();
     });
@@ -120,12 +131,16 @@ pub fn store_secret_async(
 }
 
 pub fn read_secret_async(
+    source: crate::library::LibrarySource,
     token: String,
     ctx: egui::Context,
 ) -> mpsc::Receiver<Result<Zeroizing<String>>> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let res = read_secret_blocking(&token);
+        let res = source
+            .reopen()
+            .and_then(|lib| lib.keyring_slot(&token))
+            .and_then(|(slot, _)| read_secret_blocking(&slot));
         let _ = tx.send(res);
         ctx.request_repaint();
     });
@@ -190,7 +205,7 @@ pub(crate) fn read_secret_blocking(token: &str) -> Result<Zeroizing<String>> {
     })
 }
 
-fn delete_secrets_blocking(tokens: &[String]) -> Result<()> {
+pub(crate) fn delete_secrets_blocking(tokens: &[String]) -> Result<()> {
     if tokens.is_empty() {
         return Ok(());
     }
