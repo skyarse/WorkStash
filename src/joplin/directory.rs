@@ -430,6 +430,72 @@ pub(super) fn convert(source: &Path, library: &Path) -> Result<tempfile::NamedTe
 mod tests {
     use super::*;
     #[test]
+    fn conflict_copy_keeps_original_attachment_after_reimport_and_purge() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let notes = tempfile::tempdir()?;
+        fs::write(notes.path().join("note.md"), "[file](file.txt)")?;
+        let file = notes.path().join("file.txt");
+        fs::write(&file, "first")?;
+        let mut lib = Library::open(dir.path())?;
+        import(&mut lib, notes.path())?;
+        let id = lib.entry_summaries()?[0].id;
+        let original = lib.entry_detail(id)?.unwrap();
+        let batch = original.joplin.unwrap().batch;
+        let mut draft = crate::model::Draft {
+            origin: Some(original.origin),
+            lock: Some(lib.lock_draft(&format!("edit/{id}"))?),
+            conflict: false,
+            id: Some(id),
+            section: original.summary.section,
+            kind: EntryKind::Joplin,
+            title: "Copy".into(),
+            body: format!("{} edited", original.body),
+            tags: String::new(),
+            fields: original.fields,
+            dirty_since: None,
+            restored: false,
+        };
+        // A reimport can finish before the editor first autosaves the draft.
+        fs::write(&file, "second")?;
+        let mut other = Library::open(dir.path())?;
+        import_with(&mut other, notes.path(), |mut p| {
+            p.update = true;
+            Some(p)
+        })?;
+        assert_ne!(
+            other.entry_detail(id)?.unwrap().joplin.unwrap().batch,
+            batch
+        );
+        lib.keep_draft(&draft)?;
+        assert!(lib.save_entry(&draft).is_err());
+        draft.conflict = true;
+        // A legacy draft with two possible imports must stay editable instead of guessing.
+        draft.fields.joplin_batch = None;
+        assert!(lib.save_conflict_copy(&draft).is_err());
+        assert_eq!(lib.entry_summaries()?.len(), 1);
+        draft.fields = lib.draft(&format!("edit/{id}"))?.unwrap().fields;
+        assert_eq!(draft.fields.joplin_batch.as_ref(), Some(&batch));
+        let copy = lib.save_conflict_copy(&draft)?;
+        drop(draft);
+        lib.trash_entries(&[id])?;
+        lib.purge_trash(&[id])?;
+        let archive = dir.path().join("copy.tar.gz");
+        lib.backup_to_archive(&archive)?;
+        let stage = crate::collections::restore_temp(&archive, dir.path())?;
+        let restored = Library::open(stage.path())?;
+        let detail = restored.entry_detail(copy)?.unwrap();
+        assert!(detail.body.ends_with("edited"));
+        let meta = detail.joplin.unwrap();
+        assert_eq!(meta.batch, batch);
+        assert_eq!(meta.attachments.len(), 1);
+        let (path, _) = restored
+            .joplin_attachment(&batch, &meta.attachments[0].item_id)?
+            .unwrap();
+        assert_eq!(fs::read_to_string(path)?, "first");
+        Ok(())
+    }
+
+    #[test]
     fn preview_cancel_partial_import_metadata_links_and_update() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let mut lib = Library::open(temp.path())?;

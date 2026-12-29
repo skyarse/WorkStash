@@ -9,13 +9,13 @@ use serde_json::Value;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const SCHEMA_VERSION: i32 = 10;
+const SCHEMA_VERSION: i32 = 11;
 pub const MAX_IMPORT_BYTES: u64 = 512 * 1024 * 1024;
 pub const MAX_IMPORT_FILES: usize = 10_000;
 pub const PREVIEW_LIMIT: usize = 64 * 1024;
@@ -76,15 +76,40 @@ pub struct Library {
     pub db: Connection,
 }
 
+// Check the common schema of existing catalogs before migrations can create missing tables.
+fn is_catalog(path: &Path) -> rusqlite::Result<bool> {
+    let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let tables: i64 = db.query_row(
+        "SELECT count(*) FROM sqlite_schema WHERE type='table'
+         AND name IN ('sections','entries','drafts')",
+        [],
+        |r| r.get(0),
+    )?;
+    if tables != 3 {
+        return Ok(false);
+    }
+    db.prepare("SELECT id,section,kind,title,body,asset,source,token FROM entries LIMIT 0")?;
+    db.prepare("SELECT slot,section,kind,title,body FROM drafts LIMIT 0")?;
+    let mut inbox = db.prepare("SELECT name FROM sections WHERE id=1")?;
+    inbox.exists([])
+}
+
 impl Library {
     pub fn open(parent: &Path) -> Result<Self> {
         ensure!(parent.is_dir(), msg("error.folder"));
         let root = parent.canonicalize()?.join("WorkStash.library");
+        let catalog = root.join("catalog.sqlite3");
+        if catalog.try_exists()? {
+            ensure!(
+                is_catalog(&catalog).context(msg("error.catalog"))?,
+                msg("error.catalog")
+            );
+        }
         fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)
             .create(root.join("files"))?;
-        let db = Connection::open(root.join("catalog.sqlite3"))?;
+        let db = Connection::open(catalog)?;
         Self::initialize(db, LibrarySource::capture(&root)?, true)
     }
 
@@ -343,7 +368,14 @@ impl Library {
         } else {
             None
         };
+        let mut damaged_snapshots = Vec::new();
         let revisions = if matches!(summary.kind, EntryKind::Workflow | EntryKind::Table) {
+            let mut stmt = self.db.prepare(
+                "SELECT title,asset FROM damaged_snapshots WHERE entry_id=? ORDER BY created_at DESC"
+            )?;
+            damaged_snapshots = stmt
+                .query_map([id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
             self.entry_revisions(id)?
         } else if crate::workspace::versioned(summary.kind) {
             self.history(id)?
@@ -359,10 +391,12 @@ impl Library {
         } else {
             Vec::new()
         };
+        let mut fields: EntryFields = serde_json::from_str(&raw_fields)?;
+        fields.joplin_batch = joplin.as_ref().map(|meta| meta.batch.clone());
         Ok(Some(EntryDetail {
             origin,
             related: self.related(id)?,
-            fields: serde_json::from_str(&raw_fields)?,
+            fields,
             secrets,
             summary,
             body,
@@ -370,6 +404,7 @@ impl Library {
             joplin,
             skill,
             revisions,
+            damaged_snapshots,
         }))
     }
 
@@ -391,7 +426,7 @@ impl Library {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn rollback_revision(&mut self, entry_id: i64, revision_id: i64) -> Result<()> {
+    pub fn rollback_revision(&mut self, entry_id: i64, revision_id: i64) -> Result<&'static str> {
         let _guard = self.asset_write_guard()?;
         let tx = self.db.transaction()?;
         let current: Option<(String, String, String, Option<String>, i64)> = tx
@@ -415,32 +450,46 @@ impl Library {
         let Some((rev_title, rev_body, rev_asset)) = rev else {
             bail!(msg("error.revision"));
         };
-        let value = read_snapshot(&self.root, &rev_asset, kind)?;
+        let value = read_snapshot(&self.root, &rev_asset, kind)?.valid()?;
         let creds = if kind == EntryKind::Workflow {
             extract_workflow_credentials(&value)
         } else {
             Vec::new()
         };
 
+        let outgoing = previous_snapshot(&self.root, cur_asset.as_deref(), kind)?;
         let now = unix_now();
         tx.execute(
             "DELETE FROM entry_revisions WHERE id = ? AND entry_id = ?",
             params![revision_id, entry_id],
         )?;
-        if let Some(old_asset) = cur_asset {
-            tx.execute(
-                "INSERT INTO entry_revisions(entry_id, title, body, asset, diff_summary, created_at)
-                 VALUES(?, ?, ?, ?, ?, ?)",
-                params![
-                    entry_id,
-                    cur_title,
-                    cur_body,
-                    old_asset,
-                    msg("revision.before"),
-                    cur_updated
-                ],
-            )?;
-        }
+        let status = match outgoing {
+            Some(Snapshot::Valid(_)) => {
+                tx.execute(
+                    "INSERT INTO entry_revisions(entry_id, title, body, asset, diff_summary, created_at)
+                     VALUES(?, ?, ?, ?, ?, ?)",
+                    params![
+                        entry_id,
+                        cur_title,
+                        cur_body,
+                        cur_asset,
+                        msg("revision.before"),
+                        cur_updated
+                    ],
+                )?;
+                msg("status.rolled_back")
+            }
+            Some(Snapshot::Damaged(_)) => {
+                // Preserve the bytes in place without offering a broken rollback target.
+                tx.execute(
+                    "INSERT INTO damaged_snapshots(entry_id,title,body,asset,created_at)
+                     VALUES(?,?,?,?,?)",
+                    params![entry_id, cur_title, cur_body, cur_asset, cur_updated],
+                )?;
+                msg("snapshot.salvaged")
+            }
+            None => msg("snapshot.repaired"),
+        };
         tx.execute(
             "UPDATE entries SET title = ?, body = ?, asset = ?, updated_at = ? WHERE id = ?",
             params![&rev_title, &rev_body, &rev_asset, now, entry_id],
@@ -454,7 +503,7 @@ impl Library {
         for asset in pruned {
             remove_owned_asset_dir(&self.root, &asset);
         }
-        Ok(())
+        Ok(status)
     }
 
     pub fn backup_to_archive(&self, dest: &Path) -> Result<()> {
@@ -1098,10 +1147,11 @@ impl Library {
         let (id, section, kind) = (draft.id.filter(|_| !as_copy), draft.section, draft.kind);
         let title = draft.title.trim();
         let body = &draft.body;
-        let fields = &draft.fields;
+        let mut fields = draft.fields.clone();
+        let joplin_batch = fields.joplin_batch.take();
         crate::model::expiry(&fields.expires)?;
         if !fields.host.is_empty() || !fields.port.is_empty() {
-            crate::equipment::endpoint(fields)?;
+            crate::equipment::endpoint(&fields)?;
         }
         if kind == EntryKind::Bookmark || !fields.url.trim().is_empty() {
             crate::model::web_url(&fields.url)?;
@@ -1158,8 +1208,11 @@ impl Library {
         replace_entry_tags_tx(&tx, saved, &clean_tags)?;
         tx.execute(
             "UPDATE entries SET fields=? WHERE id=?",
-            params![serde_json::to_string(fields)?, saved],
+            params![serde_json::to_string(&fields)?, saved],
         )?;
+        if as_copy && kind == EntryKind::Joplin {
+            copy_imported_note(&tx, draft, saved, joplin_batch.as_deref())?;
+        }
         let mut body = std::borrow::Cow::Borrowed(body.as_str());
         if let Some(original) = draft
             .id
@@ -1338,20 +1391,14 @@ impl Library {
         } else {
             ensure!(expected.is_none(), msg("error.snapshot_changed"));
         }
-        let old_value = if let Some(rel) = previous.as_ref().and_then(|row| row.3.as_deref()) {
-            match read_snapshot(&self.root, rel, kind) {
-                Ok(value) => Some(value),
-                Err(e)
-                    if e.downcast_ref::<std::io::Error>()
-                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
-                {
-                    None
-                }
-                Err(e) => return Err(e.context(msg("error.snapshot_read"))),
-            }
-        } else {
-            None
-        };
+        let old_value = previous_snapshot(
+            &self.root,
+            previous.as_ref().and_then(|row| row.3.as_deref()),
+            kind,
+        )?
+        .map(Snapshot::valid)
+        .transpose()
+        .context(msg("error.snapshot_read"))?;
         if let Some((id, old_title, ..)) = &previous {
             if old_title == title && old_value.as_ref() == Some(value) {
                 return Ok((*id, SnapshotChange::Same));
@@ -1546,6 +1593,34 @@ pub fn draft_slot(id: Option<i64>, kind: EntryKind) -> String {
     }
 }
 
+fn copy_imported_note(
+    tx: &Transaction<'_>,
+    draft: &Draft,
+    new: i64,
+    batch: Option<&str>,
+) -> Result<()> {
+    let token = draft
+        .origin
+        .as_deref()
+        .and_then(|s| s.split_once(':'))
+        .map(|(token, _)| token);
+    // A separate item owns a reference to the same batch. Reimport must still target the original.
+    let copied = tx.execute(
+        "INSERT INTO joplin_items(batch,item,kind,title,props,entry_id,section_id)
+         SELECT j.batch,'copy-' || c.token,1,c.title,j.props,c.id,c.section
+         FROM joplin_items j JOIN entries e ON e.id=j.entry_id JOIN entries c ON c.id=?1
+         WHERE e.id=?2 AND e.token=?3 AND j.kind=1 AND (?4 IS NULL OR j.batch=?4)",
+        params![new, draft.id, token, batch],
+    )?;
+    // Older drafts without a batch are safe only if the original has one possible import.
+    ensure!(copied == 1, msg("error.import_copy"));
+    tx.execute(
+        "UPDATE entries SET source=(SELECT 'joplin:' || batch || ':' || item FROM joplin_items WHERE entry_id=?1)
+         WHERE id=?1", [new],
+    )?;
+    Ok(())
+}
+
 fn copy_images(tx: &Transaction<'_>, id: i64, new: i64, body: &mut String) -> Result<()> {
     let keys = tx
         .prepare("SELECT key FROM note_images WHERE entry=?")?
@@ -1572,17 +1647,77 @@ fn validate_snapshot(kind: EntryKind, value: &Value) -> Result<()> {
     Ok(())
 }
 
-fn read_snapshot(root: &Path, rel: &str, kind: EntryKind) -> Result<Value> {
-    let file = fs::File::open(asset_path(root, rel)?)?;
-    let value = serde_json::from_reader(std::io::BufReader::new(file))?;
-    validate_snapshot(kind, &value)?;
-    Ok(value)
+enum Snapshot {
+    Valid(Value),
+    Damaged(anyhow::Error),
+}
+
+impl Snapshot {
+    fn valid(self) -> Result<Value> {
+        match self {
+            Self::Valid(value) => Ok(value),
+            Self::Damaged(error) => Err(error),
+        }
+    }
+}
+
+fn read_snapshot(root: &Path, rel: &str, kind: EntryKind) -> Result<Snapshot> {
+    let path = asset_path(root, rel)?;
+    ensure!(
+        path == root.join(rel) && path.metadata()?.is_file(),
+        msg("error.asset_path")
+    );
+    let file = fs::File::open(path)?;
+    let value = match serde_json::from_reader(io::BufReader::new(file)) {
+        Ok(value) => value,
+        Err(e) if e.is_io() => return Err(e.into()),
+        Err(e) => return Ok(Snapshot::Damaged(e.into())),
+    };
+    Ok(match validate_snapshot(kind, &value) {
+        Ok(()) => Snapshot::Valid(value),
+        Err(e) => Snapshot::Damaged(e),
+    })
+}
+
+// Only a missing file can be replaced without keeping the outgoing revision.
+fn previous_snapshot(root: &Path, rel: Option<&str>, kind: EntryKind) -> Result<Option<Snapshot>> {
+    let Some(rel) = rel else { return Ok(None) };
+    match read_snapshot(root, rel, kind) {
+        Ok(value) => Ok(Some(value)),
+        Err(e)
+            if e.downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e.context(msg("error.snapshot_read"))),
+    }
 }
 
 pub fn validate_assets(db: &Connection, root: &Path) -> Result<()> {
+    let mut snapshots = db.prepare(
+        "SELECT kind, title, asset FROM entries WHERE asset IS NOT NULL
+            AND (kind='workflow' OR (kind='table' AND (source IS NOT NULL OR lower(asset) NOT LIKE '%.csv')))
+         UNION ALL SELECT e.kind, r.title, r.asset FROM entry_revisions r JOIN entries e ON e.id=r.entry_id",
+    )?;
+    let mut rows = snapshots.query([])?;
+    while let Some(row) = rows.next()? {
+        let kind = EntryKind::from_db_str(&row.get::<_, String>(0)?);
+        let asset: String = row.get(2)?;
+        let title: String = row.get(1)?;
+        read_snapshot(root, &asset, kind)
+            .and_then(Snapshot::valid)
+            .with_context(|| {
+                msg_fmt(
+                    "error.backup_snapshot",
+                    &[("title", &title), ("file", &asset)],
+                )
+            })?;
+    }
     let mut refs = db.prepare(
         "SELECT asset FROM entries WHERE asset IS NOT NULL
          UNION SELECT asset FROM entry_revisions
+         UNION SELECT asset FROM damaged_snapshots
          UNION SELECT asset FROM joplin_items WHERE asset IS NOT NULL
          UNION SELECT archive FROM joplin_imports",
     )?;
@@ -1697,7 +1832,10 @@ fn delete_entries_tx(tx: &Transaction<'_>, ids: &[i64]) -> Result<DeleteCleanup>
             cleanup.assets_to_remove.push(rel);
         }
         {
-            let mut stmt = tx.prepare("SELECT asset FROM entry_revisions WHERE entry_id = ?")?;
+            let mut stmt = tx.prepare(
+                "SELECT asset FROM entry_revisions WHERE entry_id = ?1
+                UNION SELECT asset FROM damaged_snapshots WHERE entry_id = ?1",
+            )?;
             let rev_assets = stmt.query_map([id], |r| r.get::<_, String>(0))?;
             for rev_asset in rev_assets {
                 cleanup.assets_to_remove.push(rev_asset?);
@@ -1707,6 +1845,11 @@ fn delete_entries_tx(tx: &Transaction<'_>, ids: &[i64]) -> Result<DeleteCleanup>
         for batch in batches.query_map([id], |r| r.get::<_, String>(0))? {
             affected_batches.insert(batch?);
         }
+        // Only imported IDs need a tombstone for reimport.
+        tx.execute(
+            "DELETE FROM joplin_items WHERE entry_id=? AND item GLOB 'copy-*'",
+            [id],
+        )?;
         delete_fts_row(tx, id)?;
         tx.execute(
             "DELETE FROM note_images WHERE slot=?",
@@ -1861,6 +2004,24 @@ fn migrate(db: &mut Connection, root: &Path, version: i32) -> Result<()> {
         return Ok(());
     }
     let tx = db.transaction()?;
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS backup_identity(
+            id INTEGER PRIMARY KEY CHECK(id=1), owner TEXT NOT NULL
+         );
+         INSERT OR IGNORE INTO backup_identity VALUES(1, lower(hex(randomblob(16))));
+         CREATE TABLE IF NOT EXISTS damaged_snapshots(
+            entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            body TEXT NOT NULL,
+            asset TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY(entry_id, asset)
+         );",
+    )?;
+    if version == 10 {
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+        return Ok(tx.commit()?);
+    }
     tx.execute_batch(
         "CREATE TABLE IF NOT EXISTS sections(
             id INTEGER PRIMARY KEY,
@@ -3341,6 +3502,79 @@ mod tests {
         let copy = b.save_conflict_copy(&d)?;
         assert_eq!(a.full_entry_text(copy)?.unwrap(), "mine");
         assert_eq!(a.full_entry_text(new)?.unwrap(), "second");
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_repairs_missing_current_snapshot_and_keeps_backups_usable() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let csv = dir.path().join("items.CSV");
+        fs::write(&csv, "name,count\nitem,5")?;
+        lib.import(1, &csv)?;
+        for (kind, key) in [(EntryKind::Workflow, "nodes"), (EntryKind::Table, "rows")] {
+            let (id, _) = lib.snapshot(1, kind, key, "v1", &serde_json::json!({(key):[]}))?;
+            lib.snapshot(1, kind, key, "v2", &serde_json::json!({(key):[{}]}))?;
+            let current = lib.entry_detail(id)?.unwrap().summary.asset.unwrap();
+            fs::remove_file(lib.root.join(current))?;
+            let rev = lib.entry_revisions(id)?[0].id;
+            assert_eq!(lib.restore_version(id, rev)?, msg("snapshot.repaired"));
+            assert!(lib.entry_revisions(id)?.is_empty());
+            for overwrite in [true, false] {
+                let path = dir.path().join(format!("{key}-{overwrite}.tar.gz"));
+                lib.write_archive(&path, overwrite)?;
+                let stage = crate::collections::restore_temp(&path, dir.path())?;
+                let copy = Library::open(stage.path())?;
+                assert_eq!(copy.entry_detail(id)?.unwrap().summary.title, "v1");
+                assert!(copy.entry_revisions(id)?.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rollback_preserves_damaged_files_and_stops_on_io_errors() -> Result<()> {
+        for (kind, key) in [(EntryKind::Workflow, "nodes"), (EntryKind::Table, "rows")] {
+            let dir = tempfile::tempdir()?;
+            let mut lib = Library::open(dir.path())?;
+            let (id, _) = lib.snapshot(1, kind, key, "v1", &serde_json::json!({(key):[]}))?;
+            lib.snapshot(1, kind, key, "v2", &serde_json::json!({(key):[{}]}))?;
+            let rev = lib.entry_revisions(id)?[0].id;
+            let current = lib.entry_detail(id)?.unwrap().summary.asset.unwrap();
+            let archive = dir.path().join("last-good.tar.gz");
+            lib.backup_to_archive(&archive)?;
+            let previous = fs::read(&archive)?;
+            let path = lib.root.join(&current);
+            fs::remove_file(&path)?;
+            fs::create_dir(&path)?;
+            assert!(lib.restore_version(id, rev).is_err());
+            assert_eq!(lib.entry_detail(id)?.unwrap().summary.title, "v2");
+            assert_eq!(lib.entry_revisions(id)?[0].id, rev);
+            fs::remove_dir(&path)?;
+            let broken = if kind == EntryKind::Workflow {
+                "{"
+            } else {
+                r#"{"rows":false}"#
+            };
+            fs::write(&path, broken)?;
+            let error = lib.backup_to_archive(&archive).unwrap_err();
+            assert!(error.to_string().contains(&current));
+            assert_eq!(fs::read(&archive)?, previous);
+            assert_eq!(lib.restore_version(id, rev)?, msg("snapshot.salvaged"));
+            assert_eq!(fs::read_to_string(&path)?, broken);
+            lib.backup_to_archive(&archive)?;
+            let stage = crate::collections::restore_temp(&archive, dir.path())?;
+            let mut copy = Library::open(stage.path())?;
+            let detail = copy.entry_detail(id)?.unwrap();
+            assert_eq!(detail.summary.title, "v1");
+            assert!(detail.revisions.is_empty());
+            assert_eq!(detail.damaged_snapshots, [("v2".into(), current.clone())]);
+            assert_eq!(fs::read_to_string(copy.root.join(&current))?, broken);
+            copy.trash_entries(&[id])?;
+            copy.purge_trash(&[id])?;
+            assert!(!copy.root.join(&current).exists());
+            assert!(path.exists());
+        }
         Ok(())
     }
 

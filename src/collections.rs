@@ -139,6 +139,14 @@ pub fn restore_temp(archive: &Path, dest: &Path) -> Result<tempfile::TempDir> {
         lib.inherit_keyring()?;
         lib.entry_summaries()?;
         crate::library::validate_assets(&lib.db, &lib.root)?;
+        // A copy must never rotate the original library's automatic backups.
+        ensure!(
+            lib.db.execute(
+                "UPDATE backup_identity SET owner=lower(hex(randomblob(16))) WHERE id=1",
+                []
+            )? == 1,
+            msg("error.catalog")
+        );
     }
     Ok(stage)
 }
@@ -325,6 +333,65 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pack_unchecked(root: &Path, archive: &Path) -> Result<()> {
+        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
+            fs::File::create(archive)?,
+            flate2::Compression::fast(),
+        ));
+        tar.append_dir_all("WorkStash.library", root)?;
+        tar.into_inner()?.finish()?;
+        Ok(())
+    }
+
+    #[test]
+    fn foreign_database_is_rejected_before_migration_and_empty_library_is_valid() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().join("WorkStash.library");
+        fs::create_dir(&root)?;
+        let db = root.join("catalog.sqlite3");
+        rusqlite::Connection::open(&db)?.execute_batch(
+            "CREATE TABLE shopping_list(label TEXT); INSERT INTO shopping_list VALUES ('milk');",
+        )?;
+        let before = fs::read(&db)?;
+        let archive = tmp.path().join("other.tar.gz");
+        pack_unchecked(&root, &archive)?;
+        let error = crate::backups::check_manual(&archive).unwrap_err();
+        assert!(format!("{error:#}").contains(msg("error.catalog")));
+        assert!(restore_temp(&archive, tmp.path()).is_err());
+        assert!(Library::open(tmp.path()).is_err());
+        assert_eq!(fs::read(&db)?, before);
+        assert!(!root.join("files").exists());
+        let empty = tempfile::tempdir()?;
+        let lib = Library::open(empty.path())?;
+        let good = tmp.path().join("empty.tar.gz");
+        lib.backup_to_archive(&good)?;
+        crate::backups::check_manual(&good)?;
+        Ok(())
+    }
+
+    #[test]
+    fn archives_with_damaged_historical_snapshots_are_rejected() -> Result<()> {
+        use crate::model::EntryKind;
+        for (kind, key) in [(EntryKind::Workflow, "nodes"), (EntryKind::Table, "rows")] {
+            let tmp = tempfile::tempdir()?;
+            let mut lib = Library::open(tmp.path())?;
+            let (id, _) = lib.snapshot(1, kind, key, "v1", &serde_json::json!({(key):[]}))?;
+            let first = lib.entry_detail(id)?.unwrap().summary.asset.unwrap();
+            lib.snapshot(1, kind, key, "v2", &serde_json::json!({(key):[{}]}))?;
+            fs::write(lib.root.join(&first), "{}")?;
+            let archive = tmp.path().join("broken.tar.gz");
+            assert!(lib.backup_to_archive(&archive).is_err());
+            let root = lib.root.clone();
+            drop(lib);
+            pack_unchecked(&root, &archive)?;
+            let error = crate::backups::check_manual(&archive).unwrap_err();
+            assert!(format!("{error:#}").contains(&first));
+            assert!(restore_temp(&archive, tmp.path()).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_restore_rejects_missing_referenced_asset() -> Result<()> {
         let d = tempfile::tempdir()?;
@@ -373,12 +440,7 @@ mod tests {
         assert!(lib.backup_to_archive(&archive).is_err());
         let root = lib.root.clone();
         drop(lib);
-        let mut tar = tar::Builder::new(flate2::write::GzEncoder::new(
-            fs::File::create(&archive)?,
-            flate2::Compression::fast(),
-        ));
-        tar.append_dir_all("WorkStash.library", &root)?;
-        tar.into_inner()?.finish()?;
+        pack_unchecked(&root, &archive)?;
         let err = restore_temp(&archive, tmp.path()).unwrap_err();
         assert!(format!("{err:#}").contains("SKILL.md"));
         Ok(())

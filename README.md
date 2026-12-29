@@ -51,6 +51,15 @@ For desktop menu integration and automatic delta updates via `.zsync`, open the 
 
 ## Workspace, Notes, Vault & Desktop Integration
 
+### Data recovery fixes (unreleased)
+
+**Before trying this build, close older WorkStash windows and keep a verified archive from your current version.** Opening a library upgrades its catalog to schema 11. To return to v0.3.1, restore the pre-upgrade archive into a separate directory with that version.
+
+- Each library gets its own automatic backup history, even if another library used the same folder earlier that day. WorkStash keeps older archives outside the new cleanup schedule. You can still check them through **Settings → Verify a backup…**. Use **Manage libraries** to make an independent copy.
+- **Save as a new entry** keeps the original attachments of an imported note after an editing conflict. If WorkStash cannot identify the original import, it keeps the draft open.
+- Rolling back an n8n workflow or table skips a missing file. If the current JSON is damaged, WorkStash preserves the file separately. Use **Open folder** next to the damaged snapshot in the entry details to find it. A disk read error stops the rollback.
+- Backup and restore checks validate the current and historical snapshots. WorkStash checks the catalog before upgrading it and rejects archives containing an unrelated SQLite database.
+
 ### Backup and data integrity improvements (v0.3.1)
 
 **Before opening a library in v0.3.1, close older WorkStash windows and keep a verified backup.** Opening the library upgrades its catalog to schema 10. To go back to v0.3.0, use that version to restore the pre-upgrade archive in a separate directory. Keep a separate backup of your desktop keyring.

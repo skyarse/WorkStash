@@ -628,6 +628,23 @@ fn show_revisions(app: &mut App, ui: &mut egui::Ui) {
         let Some(detail) = app.selected_detail.as_ref() else {
             return;
         };
+        for (title, asset) in &detail.damaged_snapshots {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr_fmt(
+                    lang,
+                    "details.damaged_snapshot",
+                    &[("title", title)],
+                ));
+                if ui.small_button(tr(lang, "details.open_folder")).clicked() {
+                    let root = &app.library.as_ref().unwrap().root;
+                    if let Err(e) = asset_path(root, asset)
+                        .and_then(|path| desktop::open_in_file_manager(&path))
+                    {
+                        app.status = e.to_string();
+                    }
+                }
+            });
+        }
         if detail.revisions.is_empty() {
             return;
         }
@@ -683,10 +700,11 @@ fn show_revisions(app: &mut App, ui: &mut egui::Ui) {
             .as_mut()
             .unwrap()
             .restore_version(entry_id, rev_id)
-            .and_then(|()| app.reload());
-        if res.is_ok() {
-            app.status = msg("status.rolled_back").into();
-        }
+            .and_then(|status| {
+                app.reload()?;
+                app.status = status.into();
+                Ok(())
+            });
         app.report(res);
     }
 }
