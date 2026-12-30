@@ -1,5 +1,10 @@
 {
+  "error.catalog": "Could not recognize the WorkStash catalog. Check the library or archive.",
+  "error.backup_snapshot": "Could not verify the snapshot “{title}” in {file}.",
+  "error.import_copy": "Could not preserve the original note’s attachment links. The draft is still open.",
   "error.snapshot_read": "Cannot read the previous snapshot. It was left unchanged.",
+  "details.damaged_snapshot": "Damaged snapshot “{title}”",
+  "snapshot.salvaged": "Version restored. The damaged file is available separately in the entry details.",
   "error.snapshot_changed": "The entry changed or was deleted during the download. Refresh the list.",
   "snapshot.repaired": "Restored the missing file without creating a broken revision.",
   "table.encoding": "Encoding",

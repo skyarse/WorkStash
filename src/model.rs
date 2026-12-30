@@ -218,6 +218,7 @@ pub struct EntryDetail {
     pub joplin: Option<JoplinMeta>,
     pub skill: Option<SkillMeta>,
     pub revisions: Vec<EntryRevision>,
+    pub damaged_snapshots: Vec<(String, String)>,
 }
 
 #[derive(Clone, Debug)]
@@ -258,6 +259,9 @@ pub struct Draft {
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct EntryFields {
+    // Keep an imported draft tied to its resources even if another window switches revisions.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub joplin_batch: Option<String>,
     pub login: String,
     pub url: String,
     pub expires: String,

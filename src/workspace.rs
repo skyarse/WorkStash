@@ -302,14 +302,15 @@ impl Library {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-    pub fn restore_version(&mut self, id: i64, rev: i64) -> Result<()> {
+    pub fn restore_version(&mut self, id: i64, rev: i64) -> Result<&'static str> {
         let kind: String = self.db.query_row(
             "SELECT kind FROM entries WHERE id=? AND trashed_at IS NULL",
             [id],
             |r| r.get(0),
         )?;
         if versioned(EntryKind::from_db_str(&kind)) {
-            self.restore_text(id, rev)
+            self.restore_text(id, rev)?;
+            Ok(msg("status.rolled_back"))
         } else {
             self.rollback_revision(id, rev)
         }

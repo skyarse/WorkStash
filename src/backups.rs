@@ -32,6 +32,8 @@ impl Default for Policy {
 }
 #[derive(Serialize, Deserialize)]
 struct Receipt {
+    #[serde(default)]
+    owner: String,
     day: i64,
     nonce: u64,
     digest: [u8; 32],
@@ -74,11 +76,16 @@ pub fn check_manual(path: &Path) -> Result<String> {
     test_restore(path)?;
     verified_message(path)
 }
-fn retained(records: &[Receipt], p: Policy) -> BTreeSet<i64> {
+fn retained(records: &[Receipt], owner: &str, p: Policy) -> BTreeSet<i64> {
     let mut weeks = BTreeSet::new();
     let mut months = BTreeSet::new();
     let mut keep = BTreeSet::new();
-    for (i, r) in records.iter().rev().enumerate() {
+    for (i, r) in records
+        .iter()
+        .rev()
+        .filter(|r| r.owner == owner)
+        .enumerate()
+    {
         let Ok(date) = time::OffsetDateTime::from_unix_timestamp(r.day.saturating_mul(86400))
         else {
             keep.insert(r.day);
@@ -93,6 +100,15 @@ fn retained(records: &[Receipt], p: Policy) -> BTreeSet<i64> {
     }
     keep
 }
+
+fn backup_owner(db: &rusqlite::Connection) -> Result<String> {
+    let owner: String = db.query_row("SELECT owner FROM backup_identity WHERE id=1", [], |r| {
+        r.get(0)
+    })?;
+    ensure!(owner.len() == 32, msg("error.library_changed"));
+    Ok(owner)
+}
+
 fn process(
     source: &LibrarySource,
     folder: &Path,
@@ -105,43 +121,42 @@ fn process(
         folder.is_dir() && !folder.canonicalize()?.starts_with(&source.root),
         msg("error.backup_location")
     );
-    if !check_only {
-        source.verify()?;
-    }
+    let lib = source.reopen()?;
+    let owner = backup_owner(&lib.db)?;
+    let guard = fs::File::open(folder)?;
+    guard.try_lock().context(msg("error.backup_busy"))?;
     let mut records: Vec<Receipt> = if index.try_exists()? {
         serde_json::from_slice(&fs::read(index)?)?
     } else {
         vec![]
     };
     records.sort_by_key(|r| r.day);
-    let path = if check_only
-        || records
-            .last()
-            .is_some_and(|r| r.day == day && r.path(folder).is_file())
-    {
-        let r = records.last().context(msg("bk.none"))?;
+    let latest = records.iter().rfind(|r| r.owner == owner);
+    let path = if check_only || latest.is_some_and(|r| r.day == day && r.path(folder).is_file()) {
+        let r = latest.context(msg("bk.none"))?;
         let path = r.path(folder);
         verify(&path, Some(r.digest))?;
+        source.verify()?;
         path
     } else {
         let mut r = Receipt {
+            owner: owner.clone(),
             day,
             nonce: rand::random(),
             digest: [0; 32],
         };
         let path = r.path(folder);
-        let lib = source.reopen()?;
         lib.write_archive(&path, false)?;
         r.digest = verify(&path, None)?;
         source.verify()?;
         records.push(r);
         records.sort_by_key(|r| r.day);
         write_atomic(index, &serde_json::to_vec(&records)?)?;
-        let keep = retained(&records, p);
+        let keep = retained(&records, &owner, p);
         let mut saved = vec![];
         for r in records {
             let file = r.path(folder);
-            if keep.contains(&r.day) {
+            if r.owner != owner || keep.contains(&r.day) {
                 saved.push(r);
                 continue;
             }
@@ -185,7 +200,8 @@ pub fn start(app: &mut App, ctx: &egui::Context, check_only: bool) {
         return;
     };
     let id = Sha256::digest(serde_json::to_vec(&(&root, &folder)).unwrap_or_default());
-    let index = config.with_file_name(format!("backups-{id:x}.json"));
+    // Older builds interpret every receipt in their index as belonging to the current path.
+    let index = config.with_file_name(format!("backups-v2-{id:x}.json"));
     let policy = *app.desk.settings.retention.entry(root.clone()).or_default();
     let notify = app.desk.settings.notifications;
     let (tx, rx) = mpsc::channel();
@@ -255,12 +271,13 @@ mod tests {
     fn keeps_calendar_buckets() {
         let records: Vec<_> = (20000..20130)
             .map(|day| Receipt {
+                owner: "test".into(),
                 day,
                 nonce: day as u64,
                 digest: [0; 32],
             })
             .collect();
-        let kept = retained(&records, Policy::default());
+        let kept = retained(&records, "test", Policy::default());
         assert!((20123..20130).all(|d| kept.contains(&d)));
         assert!((9..=14).contains(&kept.len()));
         assert!(!kept.contains(&20000));
@@ -293,6 +310,77 @@ mod tests {
         assert!(run(2, true).is_err());
         assert!(run(3, false).is_err());
         assert!(file.exists() && manual.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn schema_ten_upgrade_assigns_a_stable_owner_without_adopting_old_archives() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let mut original = Library::open(tmp.path())?;
+        let id = original.save_text(None, 1, crate::model::EntryKind::Note, "A", "before", &[])?;
+        original.db.execute_batch(
+            "DROP TABLE backup_identity; DROP TABLE damaged_snapshots; PRAGMA user_version=10;",
+        )?;
+        drop(original);
+        let upgraded = Library::open(tmp.path())?;
+        assert_eq!(upgraded.entry_detail(id)?.unwrap().body, "before");
+        let owner = backup_owner(&upgraded.db)?;
+        drop(upgraded);
+        let reopened = Library::open(tmp.path())?;
+        assert_eq!(backup_owner(&reopened.db)?, owner);
+        let legacy: Receipt = serde_json::from_value(serde_json::json!({
+            "day": 1, "nonce": 42, "digest": vec![0u8;32]
+        }))?;
+        assert!(legacy.owner.is_empty());
+        assert!(retained(&[legacy], &owner, Policy::default()).is_empty());
+        reopened.backup_to_archive(&tmp.path().join("upgraded.tar.gz"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn reopened_path_does_not_reuse_or_prune_another_catalogs_archives() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let folder = tmp.path().join("auto");
+        fs::create_dir(&folder)?;
+        let index = tmp.path().join("index");
+        let policy = Policy {
+            daily: 1,
+            weekly: 0,
+            monthly: 0,
+        };
+        let run =
+            |lib: &Library, day, check| process(&lib.source, &folder, policy, &index, day, check);
+        let history =
+            || -> Result<Vec<Receipt>> { Ok(serde_json::from_slice(&fs::read(&index)?)?) };
+        let mut a = Library::open(tmp.path())?;
+        a.save_text(None, 1, crate::model::EntryKind::Note, "A", "first", &[])?;
+        run(&a, 1, false)?;
+        let first = history()?.remove(0);
+        let archive = first.path(&folder);
+        let root = a.root.clone();
+        drop(a);
+        fs::rename(root, tmp.path().join("moved"))?;
+
+        let mut b = Library::open(tmp.path())?;
+        b.save_text(None, 1, crate::model::EntryKind::Note, "B", "second", &[])?;
+        assert!(run(&b, 1, true).is_err());
+        run(&b, 1, false)?;
+        let entries = history()?;
+        assert_eq!(entries.len(), 2);
+        assert_ne!(entries[1].owner, first.owner);
+        let second = entries[1].path(&folder);
+        let copy = crate::collections::restore_temp(&second, tmp.path())?;
+        let copy = Library::open(copy.path())?;
+        assert_eq!(copy.entry_summaries()?[0].title, "B");
+        assert_ne!(backup_owner(&copy.db)?, entries[1].owner);
+        drop(b);
+        let b = Library::open(tmp.path())?;
+        run(&b, 1, false)?;
+        assert_eq!(history()?.len(), 2);
+        run(&b, 2, false)?;
+        assert!(!second.exists());
+        verify(&archive, Some(first.digest))?;
+        assert_eq!(history()?.len(), 2);
         Ok(())
     }
 
