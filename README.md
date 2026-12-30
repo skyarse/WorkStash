@@ -8,7 +8,7 @@ A local-first Linux desktop workspace for notes, reusable prompt templates, AI s
 
 ## Install & Update
 
-**Before opening a library in v0.3.2, close older WorkStash windows and keep a verified archive from your current version.** Opening the library upgrades its catalog to schema 11. To return to v0.3.1, restore the pre-upgrade archive into a separate directory with that version. Back up your desktop keyring separately.
+**Before upgrading a library from v0.3.1 or earlier to v0.3.2 or later, close older WorkStash windows and keep a verified archive from your current version.** Opening the library upgrades its catalog to schema 11. To return to v0.3.1, restore the pre-upgrade archive into a separate directory with that version. Back up your desktop keyring separately.
 
 ### Flatpak (Skyarse Apps)
 
