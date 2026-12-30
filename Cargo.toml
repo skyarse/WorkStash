@@ -40,7 +40,7 @@ mundy = { version = "0.2.3", default-features = false, features = ["color-scheme
 oo7 = { version = "0.4", default-features = false, features = ["async-std", "native_crypto"] }
 pollster = "1.0"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "async-std"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde_json = "1"
 sha2 = "0.10"
 tar = "0.4"
