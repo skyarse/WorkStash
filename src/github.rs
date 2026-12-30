@@ -520,7 +520,8 @@ mod tests {
         assert!(app.load(other.path()).is_err());
         tx.send(Ok(())).unwrap();
         let ctx = egui::Context::default();
-        let _ = ctx.run(Default::default(), |ctx| app.show(ctx));
+        ctx.run_ui(Default::default(), |ctx| app.show(ctx))
+            .drop_without_applying_deltas();
         assert_eq!(
             app.desk.settings.github[&root].key_id.as_deref(),
             Some("mock")

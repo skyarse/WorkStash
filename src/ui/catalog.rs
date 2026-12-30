@@ -386,33 +386,33 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             ) && ui.button(tr(lang, "desk.duplicate")).clicked()
                             {
                                 duplicate = Some(entry_id);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button(tr(lang, "org.tab")).clicked() {
                                 tab = Some(entry_id);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui
                                 .button(tr(lang, if pinned { "org.unpin" } else { "org.pin" }))
                                 .clicked()
                             {
                                 pin = Some((entry_id, !pinned));
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button(favorite_label(lang, entry_fav)).clicked() {
                                 favorite_idx = Some(index);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if entry_kind.is_text()
                                 && ui.button(tr(lang, "catalog.copy_text")).clicked()
                             {
                                 copy_body_id = Some(entry_id);
-                                ui.close_menu();
+                                ui.close();
                             }
                             ui.separator();
                             if ui.button(tr(lang, "catalog.delete_ellipsis")).clicked() {
                                 delete_one = Some((entry_id, row_for_menu.clone()));
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                     });

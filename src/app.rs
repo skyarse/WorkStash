@@ -1809,7 +1809,8 @@ impl App {
         true
     }
 
-    pub fn show(&mut self, ctx: &egui::Context) {
+    pub fn show(&mut self, root: &mut egui::Ui) {
+        let ctx = &root.ctx().clone();
         self.poll_github_write();
         if let Some(appearance) = &mut self.appearance {
             appearance.apply(ctx);
@@ -1818,7 +1819,7 @@ impl App {
         if self.vault.locked() {
             self.poll_picker(ctx);
         }
-        if crate::vault::gate(self, ctx) {
+        if crate::vault::gate(self, root) {
             crate::schedule::finish(self);
             self.poll_secret_clipboard(ctx);
             self.poll_secret(ctx);
@@ -1831,7 +1832,7 @@ impl App {
             }
             return;
         }
-        if self.manage(ctx) {
+        if self.manage(root) {
             if ctx.input(|i| i.viewport().close_requested()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
@@ -1886,7 +1887,7 @@ impl App {
             || self.pending_cleanup
             || !self.status.is_empty()
         {
-            egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+            egui::Panel::bottom("status").show(root, |ui| {
                 if let Some(job) = &self.import_job {
                     ui.horizontal(|ui| {
                         ui.spinner();
@@ -1964,7 +1965,7 @@ impl App {
         }
 
         if self.library.is_none() {
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(root, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space((ui.available_height() * 0.25).min(178.));
                     ui.label(egui::RichText::new("WorkStash").size(34.).strong());
@@ -1992,7 +1993,7 @@ impl App {
             i.raw
                 .dropped_files
                 .iter()
-                .filter_map(|f| f.path.clone())
+                .map(|f| f.path().to_owned())
                 .collect()
         });
         let mut paths = paths;
@@ -2019,10 +2020,10 @@ impl App {
         }
 
         if self.preview.is_some() {
-            ui::import_preview::show(self, ctx);
+            ui::import_preview::show(self, root);
             return;
         }
-        let wide = ctx.screen_rect().width() >= 920.;
+        let wide = ctx.content_rect().width() >= 920.;
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F1)) {
             self.desk.hide_left = !self.desk.hide_left;
         }
@@ -2076,7 +2077,7 @@ impl App {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.workspace.focus));
         }
         if self.workspace.focus {
-            egui::CentralPanel::default().show(ctx, |ui| {
+            egui::CentralPanel::default().show(root, |ui| {
                 let pad = ((ui.available_width() - 1100.) / 2.).max(0.);
                 let mut rect = ui.available_rect_before_wrap();
                 rect.min.x += pad;
@@ -2088,38 +2089,38 @@ impl App {
             ui::popups::show(self, ctx);
             return;
         }
-        let sidebar_fill = ctx.style().visuals.window_fill;
-        let panel_fill = ctx.style().visuals.panel_fill;
+        let sidebar_fill = ctx.global_style().visuals.window_fill;
+        let panel_fill = ctx.global_style().visuals.panel_fill;
         let reserve = if wide { 640. } else { 420. };
-        let maximum = (ctx.available_rect().width() - reserve).clamp(200., 460.);
+        let maximum = (root.available_width() - reserve).clamp(200., 460.);
         let sections = (!self.desk.hide_left).then(|| {
-            egui::SidePanel::left("sections")
+            egui::Panel::left("sections")
                 .resizable(true)
-                .default_width(self.sidebar_width)
-                .width_range(200.0..=maximum)
+                .default_size(self.sidebar_width)
+                .size_range(200.0..=maximum)
                 .frame(
                     egui::Frame::new()
                         .fill(sidebar_fill)
                         .inner_margin(egui::Margin::symmetric(13, 16)),
                 )
-                .show(ctx, |ui| ui::sidebar::show(self, ui, ctx))
+                .show(root, |ui| ui::sidebar::show(self, ui, ctx))
         });
         if let Some(s) = &sections {
             self.sidebar_width = s.response.rect.width();
         }
 
         if wide && !self.desk.hide_right && !self.desk.home {
-            let remaining = ctx.available_rect().width();
+            let remaining = root.available_width();
             let max_width = (remaining * 0.6).min(remaining - 320.).max(310.);
-            egui::SidePanel::right("details")
-                .default_width(430.)
-                .width_range(310.0..=max_width)
+            egui::Panel::right("details")
+                .default_size(430.)
+                .size_range(310.0..=max_width)
                 .frame(
                     egui::Frame::new()
                         .fill(sidebar_fill)
                         .inner_margin(egui::Margin::symmetric(18, 17)),
                 )
-                .show(ctx, |ui| ui::details::show(self, ui, ctx));
+                .show(root, |ui| ui::details::show(self, ui, ctx));
         }
 
         egui::CentralPanel::default()
@@ -2128,7 +2129,7 @@ impl App {
                     .fill(panel_fill)
                     .inner_margin(egui::Margin::symmetric(18, 16)),
             )
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 if self.desk.hide_left && ui.button(i18n::tr(lang, "desk.left")).clicked() {
                     self.desk.hide_left = false;
                 }
@@ -2154,9 +2155,12 @@ impl App {
                 .pointer_hover_pos()
                 .is_some_and(|p| (p.x - edge.x).abs() <= 5.)
             {
-                ctx.style().visuals.selection.stroke.color
+                ctx.global_style().visuals.selection.stroke.color
             } else {
-                ctx.style().visuals.weak_text_color().gamma_multiply(0.6)
+                ctx.global_style()
+                    .visuals
+                    .weak_text_color()
+                    .gamma_multiply(0.6)
             };
             ctx.layer_painter(egui::LayerId::background())
                 .rect_filled(grip, 2., grip_color);
@@ -2166,7 +2170,8 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         use crate::launcher::Action;
         if let Some(service) = self.launcher.clone() {
             let mut launcher = service.borrow_mut();
@@ -2198,7 +2203,7 @@ impl eframe::App for App {
                 _ => {}
             }
         }
-        self.show(ctx);
+        self.show(root);
         if let Some(token) = self.runner_token.take() {
             self.report(crate::launcher::activate(frame, token));
         }
@@ -2228,6 +2233,16 @@ impl eframe::App for App {
 mod ui_tests {
     use super::*;
 
+    fn frame_shapes(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        draw: impl FnMut(&mut egui::Ui),
+    ) -> Vec<egui::epaint::ClippedShape> {
+        let mut frame = ctx.run_ui(input, draw);
+        frame.textures_delta.clear();
+        frame.shapes
+    }
+
     fn catalog_frame(
         app: &mut App,
         ctx: &egui::Context,
@@ -2241,22 +2256,19 @@ mod ui_tests {
             events,
             ..Default::default()
         };
-        ctx.run(input, |ctx| {
-            app.show(ctx);
-        })
-        .shapes
-        .into_iter()
-        .filter_map(|s| {
-            if let egui::Shape::Text(text) = s.shape {
-                Some((
-                    text.galley.job.text.clone(),
-                    text.visual_bounding_rect().center(),
-                ))
-            } else {
-                None
-            }
-        })
-        .collect()
+        frame_shapes(ctx, input, |ui| app.show(ui))
+            .into_iter()
+            .filter_map(|s| {
+                if let egui::Shape::Text(text) = s.shape {
+                    Some((
+                        text.galley.job.text.clone(),
+                        text.visual_bounding_rect().center(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     fn click(app: &mut App, ctx: &egui::Context, pos: egui::Pos2) {
@@ -2567,13 +2579,15 @@ mod ui_tests {
         app.reload()?;
         app.palette = Some(ui::palette::PaletteState::open());
         app.palette.as_mut().unwrap().query = "target".into();
-        let _ = ctx.run(Default::default(), |c| app.show(c));
+        ctx.run_ui(Default::default(), |c| app.show(c))
+            .drop_without_applying_deltas();
         app.library
             .as_mut()
             .unwrap()
             .save_text(None, 1, EntryKind::Note, "unrelated", "", &[])?;
         app.reload()?;
-        let _ = ctx.run(Default::default(), |c| app.show(c));
+        ctx.run_ui(Default::default(), |c| app.show(c))
+            .drop_without_applying_deltas();
         assert_eq!(app.entries[app.palette.unwrap().results[0]].id, id);
         Ok(())
     }
@@ -2594,7 +2608,8 @@ mod ui_tests {
             credential_token: None,
         });
         let mut frame = |events| {
-            ctx.run(
+            frame_shapes(
+                &ctx,
                 egui::RawInput {
                     events,
                     ..Default::default()
@@ -2605,7 +2620,6 @@ mod ui_tests {
             )
         };
         let pos = frame(vec![])
-            .shapes
             .into_iter()
             .find_map(|s| {
                 if let egui::Shape::Text(t) = s.shape {
@@ -2789,7 +2803,8 @@ mod ui_tests {
                 events,
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| app.show(ctx));
+            ctx.run_ui(input, |ctx| app.show(ctx))
+                .drop_without_applying_deltas();
         };
         frame(&mut app, vec![]);
         frame(&mut app, press(egui::Key::K, egui::Modifiers::CTRL));
@@ -2920,9 +2935,8 @@ mod ui_tests {
             .unwrap()
             .1;
         click(&mut app, &ctx, rename);
-        let frame = ctx.run(egui::RawInput::default(), |ctx| app.show(ctx));
+        let frame = frame_shapes(&ctx, egui::RawInput::default(), |ctx| app.show(ctx));
         let swatches = frame
-            .shapes
             .iter()
             .filter_map(|s| match &s.shape {
                 egui::Shape::Circle(c)
@@ -2935,7 +2949,6 @@ mod ui_tests {
             .collect::<Vec<_>>();
         assert_eq!(swatches.len(), 10);
         let save = frame
-            .shapes
             .iter()
             .find_map(|s| match &s.shape {
                 egui::Shape::Text(t) if t.galley.job.text == "Переименовать" => {
@@ -2966,7 +2979,8 @@ mod ui_tests {
         lib.add_section("Docker")?;
         app.reload()?;
         let positions = |app: &mut App| {
-            let frame = ctx.run(
+            let frame = frame_shapes(
+                &ctx,
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -2978,7 +2992,6 @@ mod ui_tests {
             );
             let bounds = |title: &str| {
                 frame
-                    .shapes
                     .iter()
                     .find_map(|s| {
                         let egui::Shape::Text(t) = &s.shape else {

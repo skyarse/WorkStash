@@ -3,13 +3,14 @@ use crate::{
     i18n::{tr, tr_fmt},
 };
 use eframe::egui;
-pub fn show(app: &mut App, ctx: &egui::Context) {
+pub fn show(app: &mut App, root: &mut egui::Ui) {
+    let ctx = &root.ctx().clone();
     let lang = app.lang();
     let state = app.preview.as_mut().unwrap();
     let p = &mut state.preview;
     let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
     let mut confirm = false;
-    egui::CentralPanel::default().show(ctx, |ui| {
+    egui::CentralPanel::default().show(root, |ui| {
         ui.add_space(12.);
         ui.heading(tr(lang, "import.title"));
         ui.horizontal_wrapped(|ui| {

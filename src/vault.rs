@@ -197,7 +197,8 @@ impl Vault {
         self.salt.is_some() && self.key.is_none()
     }
 }
-pub fn gate(app: &mut App, ctx: &egui::Context) -> bool {
+pub fn gate(app: &mut App, root: &mut egui::Ui) -> bool {
+    let ctx = &root.ctx().clone();
     let v = &mut app.vault;
     if let Some(rx) = &v.pending {
         match rx.try_recv() {
@@ -266,7 +267,7 @@ pub fn gate(app: &mut App, ctx: &egui::Context) -> bool {
         return false;
     }
     let lang = app.lang();
-    egui::CentralPanel::default().show(ctx, |ui| {
+    egui::CentralPanel::default().show(root, |ui| {
         ui.add_space(ui.available_height() * 0.32);
         ui.vertical_centered(|ui| {
             ui.heading(tr(lang, "safe.locked"));

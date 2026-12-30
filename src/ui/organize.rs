@@ -91,12 +91,7 @@ pub fn style_settings(app: &mut App, ui: &mut egui::Ui) {
                     egui::Button::image(image).selected(active).corner_radius(6),
                 );
                 r.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::Button,
-                        true,
-                        active,
-                        tr(lang, label),
-                    )
+                    egui::WidgetInfo::selected(egui::Role::Button, true, active, tr(lang, label))
                 });
                 if r.on_hover_text(tr(lang, label)).clicked() {
                     style.icon = id.into();
@@ -139,9 +134,7 @@ pub fn style_settings(app: &mut App, ui: &mut egui::Ui) {
                 style.color = i;
             }
             let active = style.color == i;
-            r.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Button, true, active, &name)
-            });
+            r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &name));
             ui.painter().circle_filled(rect.center(), 10., fill);
             if active || r.hovered() || r.has_focus() {
                 ui.painter().circle_stroke(rect.center(), 12.5, (1.5, fill));
@@ -291,7 +284,7 @@ pub fn tree(app: &mut App, ui: &mut egui::Ui) {
                             );
                             ui.spacing_mut().button_padding.x = 6.;
                             r.widget_info(|| {
-                                egui::WidgetInfo::labeled(egui::WidgetType::Button, true, hint)
+                                egui::WidgetInfo::labeled(egui::Role::Button, true, hint)
                             });
                             if r.on_hover_text(hint).clicked()
                                 && !app.workspace.collapsed.remove(&id)
@@ -346,7 +339,7 @@ pub fn tree(app: &mut App, ui: &mut egui::Ui) {
                                 ] {
                                     if ui.button(tr(lang, key)).clicked() {
                                         menu = Some((id, n, r.clone()));
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                 }
                             });
@@ -643,14 +636,15 @@ mod tests {
         let ctx = egui::Context::default();
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
             ctx.set_theme(theme);
-            let _ = ctx.run(Default::default(), |ctx| {
+            ctx.run_ui(Default::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
                     assert_eq!(hex(color(ui, value.color)), "#0377FF");
                     assert_eq!(hex(color(ui, custom_color([0, 0, 0]))), "#000000");
                     assert_eq!(color(ui, 0), ui.visuals().text_color());
                     assert_ne!(color(ui, 4), color(ui, 0));
                 });
-            });
+            })
+            .drop_without_applying_deltas();
         }
         Ok(())
     }

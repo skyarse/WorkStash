@@ -642,7 +642,8 @@ mod tests {
                 )),
                 ..Default::default()
             };
-            let _ = ctx.run(input, |ctx| app.show(ctx));
+            ctx.run_ui(input, |ctx| app.show(ctx))
+                .drop_without_applying_deltas();
             assert_eq!(app.board.tab, tab);
         }
         assert_eq!(app.board.list[0].tasks.len(), 3);
