@@ -170,7 +170,7 @@ impl Flow {
                 continue;
             }
             let response = ui
-                .interact(r, ui.id().with(i), egui::Sense::click())
+                .interact(r, ui.scope_id().with(i), egui::Sense::click())
                 .on_hover_text(&node.name);
             if response.clicked() {
                 self.selected = i;

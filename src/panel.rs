@@ -42,7 +42,7 @@ impl OpenPanel {
     }
 
     pub fn should_close(&self, ctx: &egui::Context) -> bool {
-        if ctx.memory(|m| m.any_popup_open()) {
+        if egui::Popup::is_any_open(ctx) {
             return false;
         }
         ctx.input(|i| {
@@ -55,7 +55,7 @@ impl OpenPanel {
     }
 
     pub fn draw(&self, ctx: &egui::Context, body: impl FnOnce(&mut egui::Ui)) -> Rect {
-        let screen = ctx.screen_rect();
+        let screen = ctx.content_rect();
         let width = (match self.kind {
             Panel::Section | Panel::RenameSection => 316.,
             Panel::Settings => 290.,
@@ -83,7 +83,7 @@ impl OpenPanel {
             (false, true) => Align2::RIGHT_TOP,
             (false, false) => Align2::LEFT_TOP,
         };
-        egui::Area::new(egui::Id::new(("workstash-panel", self.kind as u8)))
+        egui::Area::new(egui::Id::unique(("workstash-panel", self.kind as u8)))
             .order(egui::Order::Foreground)
             .movable(false)
             .pivot(pivot)

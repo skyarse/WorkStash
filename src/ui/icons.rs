@@ -54,18 +54,17 @@ impl Icon {
     }
 
     pub(super) fn image(self, ui: &egui::Ui, size: f32, tint: Color32) -> egui::Image<'static> {
-        let id = egui::Id::new("workspace-icons");
+        let id = egui::Id::unique("workspace-icons");
         let texture = ui
             .data(|data| data.get_temp::<egui::TextureHandle>(id))
             .unwrap_or_else(|| {
-                let image = egui::ColorImage {
-                    size: [SIDE * COUNT, SIDE],
-                    pixels: MASK
-                        .iter()
+                let image = egui::ColorImage::new(
+                    [SIDE * COUNT, SIDE],
+                    MASK.iter()
                         .copied()
                         .map(Color32::from_white_alpha)
                         .collect(),
-                };
+                );
                 let texture = ui
                     .ctx()
                     .load_texture("workspace-icons", image, Default::default());

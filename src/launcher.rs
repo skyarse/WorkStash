@@ -188,7 +188,9 @@ pub fn desktop_entry(path: &Path) -> Result<String> {
             _ => quoted.push(c),
         }
     }
-    Ok(format!("[Desktop Entry]\nType=Application\nName=WorkStash\nExec=\"{quoted}\"\nTerminal=false\nX-WorkStash-Autostart=true\n"))
+    // GIO checks the executable name before expanding doubled percent signs.
+    let prefix = if path.contains('%') { "env -- " } else { "" };
+    Ok(format!("[Desktop Entry]\nType=Application\nName=WorkStash\nExec={prefix}\"{quoted}\"\nTerminal=false\nX-WorkStash-Autostart=true\n"))
 }
 
 fn set_autostart(enabled: bool) -> Result<()> {
@@ -483,7 +485,9 @@ mod tests {
     fn startup_exec_is_a_single_absolute_argument() {
         let text =
             super::desktop_entry(std::path::Path::new("/home/test/My 100% AppImage")).unwrap();
-        assert!(text.contains("Exec=\"/home/test/My 100%% AppImage\"\n"));
+        assert!(text.contains("Exec=env -- \"/home/test/My 100%% AppImage\"\n"));
+        let plain = super::desktop_entry(std::path::Path::new("/home/test/My AppImage")).unwrap();
+        assert!(plain.contains("Exec=\"/home/test/My AppImage\"\n"));
         assert!(super::desktop_entry(std::path::Path::new("/home/test/a\nExec=b")).is_err());
     }
 

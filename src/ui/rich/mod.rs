@@ -94,7 +94,7 @@ impl Editor {
                     };
                     if ui.button(label).clicked() {
                         action = Some(Action::Heading(n));
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });
@@ -106,7 +106,7 @@ impl Editor {
                 ] {
                     if ui.button(tr(lang, key)).clicked() {
                         action = Some(Action::Style(Format::Family(f)));
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });
@@ -114,7 +114,7 @@ impl Editor {
                 for size in [12, 14, 16, 18, 20, 24, 28, 32, 40, 48] {
                     if ui.button(format!("{size} px")).clicked() {
                         action = Some(Action::Style(Format::Size(size)));
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });
@@ -351,7 +351,7 @@ impl Editor {
                         self.remember(&d.body);
                         d.body = d.body.replace(&self.find, &self.replace);
                         changed = true;
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });
@@ -369,7 +369,7 @@ impl Editor {
                         self.remember(&d.body);
                         d.body.push_str(&format!("\n\n{value}\n"));
                         changed = true;
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });
@@ -385,7 +385,7 @@ impl Editor {
                             }
                             d.tags.push_str(name);
                             changed = true;
-                            ui.close_menu();
+                            ui.close();
                         }
                     }
                 });
@@ -519,17 +519,19 @@ impl Editor {
                                     }
                                 });
                                 let theme = CodeTheme::from_memory(ui.ctx(), ui.style());
-                                let mut layouter = |ui: &egui::Ui, text: &str, width: f32| {
-                                    let mut job = syntax_highlighting::highlight(
-                                        ui.ctx(),
-                                        ui.style(),
-                                        &theme,
-                                        text,
-                                        syntax(language.trim()),
-                                    );
-                                    job.wrap.max_width = width;
-                                    ui.fonts(|f| f.layout_job(job))
-                                };
+                                let mut layouter =
+                                    |ui: &egui::Ui, text: &dyn egui::TextBuffer, width: f32| {
+                                        let text = text.as_str();
+                                        let mut job = syntax_highlighting::highlight(
+                                            ui.ctx(),
+                                            ui.style(),
+                                            &theme,
+                                            text,
+                                            syntax(language.trim()),
+                                        );
+                                        job.wrap.max_width = width;
+                                        ui.ctx().fonts_mut(|f| f.layout_job(job))
+                                    };
                                 edited |= ui
                                     .add(
                                         TextEdit::multiline(&mut code)
@@ -579,20 +581,22 @@ impl Editor {
                                             edited = true;
                                         }
                                     }
-                                    let mut layouter = |ui: &egui::Ui, s: &str, width: f32| {
-                                        let mut job = if s == doc.plain {
-                                            doc.layout(ui, n)
-                                        } else {
-                                            let mut modified = Inline {
-                                                plain: doc.plain.clone(),
-                                                styles: doc.styles.clone(),
+                                    let mut layouter =
+                                        |ui: &egui::Ui, s: &dyn egui::TextBuffer, width: f32| {
+                                            let s = s.as_str();
+                                            let mut job = if s == doc.plain {
+                                                doc.layout(ui, n)
+                                            } else {
+                                                let mut modified = Inline {
+                                                    plain: doc.plain.clone(),
+                                                    styles: doc.styles.clone(),
+                                                };
+                                                modified.update(s.to_string(), self.typing);
+                                                modified.layout(ui, n)
                                             };
-                                            modified.update(s.to_string(), self.typing);
-                                            modified.layout(ui, n)
+                                            job.wrap.max_width = width;
+                                            ui.ctx().fonts_mut(|f| f.layout_job(job))
                                         };
-                                        job.wrap.max_width = width;
-                                        ui.fonts(|f| f.layout_job(job))
-                                    };
                                     let out = TextEdit::multiline(&mut text)
                                         .desired_width(f32::INFINITY)
                                         .desired_rows(
@@ -602,7 +606,7 @@ impl Editor {
                                                 1
                                             },
                                         )
-                                        .frame(false)
+                                        .frame(egui::Frame::NONE)
                                         .hint_text(tr(lang, "rich.start"))
                                         .layouter(&mut layouter)
                                         .show(ui);
@@ -613,7 +617,8 @@ impl Editor {
                                         self.field = Some(out.response.id);
                                         self.active = idx;
                                         if let Some(r) = out.cursor_range {
-                                            self.selection = r.as_sorted_char_range();
+                                            let range = r.as_sorted_char_range();
+                                            self.selection = range.start.0..range.end.0;
                                         }
                                     }
                                     edited |= out.response.changed();
@@ -701,7 +706,7 @@ impl Reader<'_> {
                         for (n, b) in heads.clone() {
                             if ui.button(b.source).clicked() {
                                 jump = Some(n);
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                     });

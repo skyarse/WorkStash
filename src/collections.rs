@@ -199,11 +199,12 @@ impl App {
             ctx.request_repaint();
         });
     }
-    pub fn manage(&mut self, ctx: &egui::Context) -> bool {
+    pub fn manage(&mut self, root: &mut egui::Ui) -> bool {
+        let ctx = &root.ctx().clone();
         if let Some(rx) = &self.manager.transfer {
             match rx.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {
-                    egui::CentralPanel::default().show(ctx, |ui| {
+                    egui::CentralPanel::default().show(root, |ui| {
                         ui.spinner();
                         ui.label(msg("libs.busy"));
                     });

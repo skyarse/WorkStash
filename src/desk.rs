@@ -184,7 +184,7 @@ impl Desk {
         if !self.live {
             return;
         }
-        let dark = ctx.style().visuals.dark_mode;
+        let dark = ctx.global_style().visuals.dark_mode;
         if self.last_style == Some(dark) {
             return;
         }
