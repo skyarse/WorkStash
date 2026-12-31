@@ -12,7 +12,7 @@ use chacha20poly1305::{
 };
 use eframe::egui;
 use hmac::Mac;
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::OsRng, TryRngCore};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     path::Path,
@@ -32,6 +32,14 @@ pub struct Vault {
     pending: Option<Unlock>,
     error: bool,
 }
+fn new_salt() -> Result<Vec<u8>> {
+    Ok([
+        OsRng.try_next_u64()?.to_ne_bytes(),
+        OsRng.try_next_u64()?.to_ne_bytes(),
+    ]
+    .concat())
+}
+
 fn key(password: &str, salt: &[u8]) -> Result<Key> {
     let mut k = Zeroizing::new([0; 32]);
     let p = argon2::Params::new(65536, 3, 4, Some(32)).unwrap();
@@ -42,7 +50,7 @@ fn key(password: &str, salt: &[u8]) -> Result<Key> {
 }
 fn seal(key: &Key, context: &str, secret: &[u8]) -> Result<Vec<u8>> {
     let mut nonce = [0u8; 24];
-    OsRng.fill_bytes(&mut nonce);
+    OsRng.try_fill_bytes(&mut nonce)?;
     let data = XChaCha20Poly1305::new((&**key).into())
         .encrypt(
             (&nonce).into(),
@@ -106,7 +114,8 @@ fn code(seed: &str, now: i64) -> Result<String> {
             .context(msg("safe.seed"))?,
     );
     ensure!(secret.len() >= 10, msg("safe.seed"));
-    let mut mac = <hmac::Hmac<sha1::Sha1> as Mac>::new_from_slice(&secret).unwrap();
+    let mut mac = <hmac::Hmac<sha1::Sha1> as hmac::KeyInit>::new_from_slice(&secret)
+        .context(msg("safe.seed"))?;
     mac.update(&(now as u64 / 30).to_be_bytes());
     let digest = mac.finalize().into_bytes();
     let offset = (digest[19] & 15) as usize;
@@ -159,16 +168,13 @@ impl Vault {
         {
             let pass = std::mem::take(&mut self.pass);
             self.confirm = Default::default();
-            let salt = self.salt.clone().unwrap_or_else(|| {
-                let mut b = vec![0; 16];
-                OsRng.fill_bytes(&mut b);
-                b
-            });
+            let salt = self.salt.clone().map_or_else(new_salt, Ok);
             let (tx, rx) = mpsc::channel();
             self.pending = Some(rx);
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
-                let _ = tx.send(key(&pass, &salt).map(|k| (k, salt)));
+                let result = salt.and_then(|salt| key(&pass, &salt).map(|k| (k, salt)));
+                let _ = tx.send(result);
                 ctx.request_repaint();
             });
         }
@@ -527,6 +533,14 @@ pub fn import(app: &mut App, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_vaults_use_fresh_16_byte_salts() -> Result<()> {
+        let salt = new_salt()?;
+        assert_eq!(salt.len(), 16);
+        assert_ne!(salt, new_salt()?);
+        Ok(())
+    }
+
     #[test]
     fn otp_vector_and_authenticated_encryption() -> Result<()> {
         assert_eq!(code("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59)?, "287082");

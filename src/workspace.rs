@@ -379,6 +379,33 @@ pub fn snapshot(tx: &Transaction<'_>, id: i64, title: &str, body: &str, force: b
 mod tests {
     use super::*;
     #[test]
+    fn section_colors_round_trip_and_reject_invalid_values() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut lib = Library::open(dir.path())?;
+        let style = Section {
+            color: 3,
+            ..Default::default()
+        };
+        let id = lib.configure_section(None, "Colors", &style)?;
+        drop(lib);
+        let lib = Library::open(dir.path())?;
+        let mut workspace = Workspace::default();
+        workspace.refresh(&lib.db)?;
+        assert_eq!(workspace.sections[&id].color, 3);
+        if usize::BITS == 64 {
+            let invalid = Section {
+                color: usize::MAX,
+                ..style
+            };
+            assert!(set_section(&lib.db, id, &invalid).is_err());
+        }
+        lib.db
+            .execute("UPDATE section_style SET color=-1 WHERE section=?", [id])?;
+        assert!(workspace.refresh(&lib.db).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn tree_rejects_cycles_and_promotes_children() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut lib = Library::open(dir.path())?;

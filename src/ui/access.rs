@@ -5,7 +5,7 @@ use crate::{
     model,
 };
 use eframe::egui;
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::OsRng, TryRngCore};
 use zeroize::Zeroizing;
 
 pub struct AccessState {

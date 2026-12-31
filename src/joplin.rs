@@ -404,7 +404,7 @@ pub fn import_with(
         for note in &notes {
             digest.update(note.item_id.as_bytes());
         }
-        batch = format!("{:x}", digest.finalize());
+        batch = data_encoding::HEXLOWER.encode(&digest.finalize());
         let mut tags = HashSet::new();
         for item in staged_items.iter().filter(|i| i.kind == 6) {
             let props: Value = serde_json::from_str(&item.props_json)?;
@@ -737,13 +737,7 @@ fn copy_and_hash(src: &Path, dst: &Path) -> Result<(String, u64)> {
         hasher.update(&buf[..n]);
     }
     output.flush()?;
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(64);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    Ok((hex, total))
+    Ok((data_encoding::HEXLOWER.encode(&hasher.finalize()), total))
 }
 
 fn normalize_tar_path(path: &Path) -> Result<String> {
