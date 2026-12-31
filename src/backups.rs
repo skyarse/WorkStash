@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    fs, io,
+    fs,
+    io::Read,
     path::{Path, PathBuf},
     sync::mpsc,
 };
@@ -52,7 +53,16 @@ fn digest(path: &Path) -> Result<[u8; 32]> {
         msg("error.archive_path")
     );
     let mut sha = Sha256::new();
-    io::copy(&mut fs::File::open(path)?, &mut sha)?;
+    let mut file = fs::File::open(path)?;
+    let mut buf = [0; 32 * 1024];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => sha.update(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
     Ok(sha.finalize().into())
 }
 fn verify(path: &Path, expected: Option<[u8; 32]>) -> Result<[u8; 32]> {
@@ -201,7 +211,10 @@ pub fn start(app: &mut App, ctx: &egui::Context, check_only: bool) {
     };
     let id = Sha256::digest(serde_json::to_vec(&(&root, &folder)).unwrap_or_default());
     // Older builds interpret every receipt in their index as belonging to the current path.
-    let index = config.with_file_name(format!("backups-v2-{id:x}.json"));
+    let index = config.with_file_name(format!(
+        "backups-v2-{}.json",
+        data_encoding::HEXLOWER.encode(&id)
+    ));
     let policy = *app.desk.settings.retention.entry(root.clone()).or_default();
     let notify = app.desk.settings.notifications;
     let (tx, rx) = mpsc::channel();
@@ -246,6 +259,16 @@ pub fn options(app: &mut App, root: &Path, ui: &mut egui::Ui) {
 mod tests {
     use super::*;
     use crate::library::Library;
+    #[test]
+    fn backup_digest_includes_partial_final_buffer() -> Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let data = vec![0x5a; 65_537];
+        fs::write(file.path(), &data)?;
+        let expected: [u8; 32] = Sha256::digest(&data).into();
+        assert_eq!(digest(file.path())?, expected);
+        Ok(())
+    }
+
     #[test]
     fn manual_check_preserves_existing_backup_on_failed_restore() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -12,7 +12,7 @@ use chacha20poly1305::{
 };
 use eframe::egui;
 use hmac::Mac;
-use rand::{rngs::OsRng, RngCore};
+use rand::{rngs::OsRng, TryRngCore};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     path::Path,
@@ -42,7 +42,7 @@ fn key(password: &str, salt: &[u8]) -> Result<Key> {
 }
 fn seal(key: &Key, context: &str, secret: &[u8]) -> Result<Vec<u8>> {
     let mut nonce = [0u8; 24];
-    OsRng.fill_bytes(&mut nonce);
+    OsRng.try_fill_bytes(&mut nonce)?;
     let data = XChaCha20Poly1305::new((&**key).into())
         .encrypt(
             (&nonce).into(),
@@ -106,7 +106,8 @@ fn code(seed: &str, now: i64) -> Result<String> {
             .context(msg("safe.seed"))?,
     );
     ensure!(secret.len() >= 10, msg("safe.seed"));
-    let mut mac = <hmac::Hmac<sha1::Sha1> as Mac>::new_from_slice(&secret).unwrap();
+    let mut mac = <hmac::Hmac<sha1::Sha1> as hmac::KeyInit>::new_from_slice(&secret)
+        .context(msg("safe.seed"))?;
     mac.update(&(now as u64 / 30).to_be_bytes());
     let digest = mac.finalize().into_bytes();
     let offset = (digest[19] & 15) as usize;
@@ -159,11 +160,16 @@ impl Vault {
         {
             let pass = std::mem::take(&mut self.pass);
             self.confirm = Default::default();
-            let salt = self.salt.clone().unwrap_or_else(|| {
-                let mut b = vec![0; 16];
-                OsRng.fill_bytes(&mut b);
-                b
-            });
+            let salt = if let Some(salt) = &self.salt {
+                salt.clone()
+            } else {
+                let mut salt = vec![0; 16];
+                if OsRng.try_fill_bytes(&mut salt).is_err() {
+                    self.error = true;
+                    return;
+                }
+                salt
+            };
             let (tx, rx) = mpsc::channel();
             self.pending = Some(rx);
             let ctx = ui.ctx().clone();

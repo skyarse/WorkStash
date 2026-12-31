@@ -6,7 +6,7 @@ use yaml_rust::{Yaml, YamlLoader};
 type Archive = tar::Builder<fs::File>;
 
 fn id(key: &str) -> String {
-    format!("{:x}", Sha256::digest(key.as_bytes()))[..32].to_owned()
+    data_encoding::HEXLOWER.encode(&Sha256::digest(key.as_bytes())[..16])
 }
 
 fn add(out: &mut Archive, path: &str, data: &[u8]) -> Result<()> {
@@ -429,6 +429,11 @@ pub(super) fn convert(source: &Path, library: &Path) -> Result<tempfile::NamedTe
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn existing_joplin_ids_keep_their_lowercase_prefix() {
+        assert_eq!(id("abc"), "ba7816bf8f01cfea414140de5dae2223");
+    }
+
     #[test]
     fn conflict_copy_keeps_original_attachment_after_reimport_and_purge() -> Result<()> {
         let dir = tempfile::tempdir()?;
