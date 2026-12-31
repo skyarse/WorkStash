@@ -32,6 +32,14 @@ pub struct Vault {
     pending: Option<Unlock>,
     error: bool,
 }
+fn new_salt() -> Result<Vec<u8>> {
+    Ok([
+        OsRng.try_next_u64()?.to_ne_bytes(),
+        OsRng.try_next_u64()?.to_ne_bytes(),
+    ]
+    .concat())
+}
+
 fn key(password: &str, salt: &[u8]) -> Result<Key> {
     let mut k = Zeroizing::new([0; 32]);
     let p = argon2::Params::new(65536, 3, 4, Some(32)).unwrap();
@@ -160,21 +168,13 @@ impl Vault {
         {
             let pass = std::mem::take(&mut self.pass);
             self.confirm = Default::default();
-            let salt = if let Some(salt) = &self.salt {
-                salt.clone()
-            } else {
-                let mut salt = vec![0; 16];
-                if OsRng.try_fill_bytes(&mut salt).is_err() {
-                    self.error = true;
-                    return;
-                }
-                salt
-            };
+            let salt = self.salt.clone().map_or_else(new_salt, Ok);
             let (tx, rx) = mpsc::channel();
             self.pending = Some(rx);
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
-                let _ = tx.send(key(&pass, &salt).map(|k| (k, salt)));
+                let result = salt.and_then(|salt| key(&pass, &salt).map(|k| (k, salt)));
+                let _ = tx.send(result);
                 ctx.request_repaint();
             });
         }
@@ -533,6 +533,14 @@ pub fn import(app: &mut App, path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn new_vaults_use_fresh_16_byte_salts() -> Result<()> {
+        let salt = new_salt()?;
+        assert_eq!(salt.len(), 16);
+        assert_ne!(salt, new_salt()?);
+        Ok(())
+    }
+
     #[test]
     fn otp_vector_and_authenticated_encryption() -> Result<()> {
         assert_eq!(code("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59)?, "287082");
