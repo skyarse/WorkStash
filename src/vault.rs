@@ -8,7 +8,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use chacha20poly1305::{
     aead::{Aead, Payload},
-    KeyInit, XChaCha20Poly1305,
+    KeyInit, XChaCha20Poly1305, XNonce,
 };
 use eframe::egui;
 use hmac::Mac;
@@ -49,11 +49,11 @@ fn key(password: &str, salt: &[u8]) -> Result<Key> {
     Ok(k)
 }
 fn seal(key: &Key, context: &str, secret: &[u8]) -> Result<Vec<u8>> {
-    let mut nonce = [0u8; 24];
+    let mut nonce = XNonce::default();
     SysRng.try_fill_bytes(&mut nonce)?;
     let data = XChaCha20Poly1305::new((&**key).into())
         .encrypt(
-            (&nonce).into(),
+            &nonce,
             Payload {
                 msg: secret,
                 aad: context.as_bytes(),
@@ -538,6 +538,18 @@ mod tests {
         let salt = new_salt()?;
         assert_eq!(salt.len(), 16);
         assert_ne!(salt, new_salt()?);
+        Ok(())
+    }
+
+    #[test]
+    fn sealing_the_same_secret_uses_fresh_nonces() -> Result<()> {
+        let k = Zeroizing::new(rand::random());
+        let first = seal(&k, "a", b"example")?;
+        let second = seal(&k, "a", b"example")?;
+        assert_ne!(first[..24], second[..24]);
+        for record in [first, second] {
+            assert_eq!(&**decrypt(&k, "a", &record)?, b"example");
+        }
         Ok(())
     }
 
