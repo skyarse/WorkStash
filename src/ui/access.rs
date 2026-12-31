@@ -5,7 +5,7 @@ use crate::{
     model,
 };
 use eframe::egui;
-use rand::{rngs::OsRng, TryRngCore};
+use rand::{rngs::SysRng, TryRng};
 use zeroize::Zeroizing;
 
 pub struct AccessState {
@@ -38,7 +38,7 @@ fn generate(length: usize, symbols: bool) -> anyhow::Result<Zeroizing<String>> {
     // Reject the incomplete range so all characters have the same probability.
     let limit = 256 - 256 % alphabet.len();
     while result.len() < length {
-        OsRng.try_fill_bytes(&mut *bytes)?;
+        SysRng.try_fill_bytes(&mut *bytes)?;
         for &byte in bytes.iter() {
             let index = byte as usize;
             if index < limit {

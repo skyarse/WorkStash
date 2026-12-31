@@ -12,7 +12,7 @@ use chacha20poly1305::{
 };
 use eframe::egui;
 use hmac::Mac;
-use rand::{rngs::OsRng, TryRngCore};
+use rand::{rngs::SysRng, TryRng};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     path::Path,
@@ -34,8 +34,8 @@ pub struct Vault {
 }
 fn new_salt() -> Result<Vec<u8>> {
     Ok([
-        OsRng.try_next_u64()?.to_ne_bytes(),
-        OsRng.try_next_u64()?.to_ne_bytes(),
+        SysRng.try_next_u64()?.to_ne_bytes(),
+        SysRng.try_next_u64()?.to_ne_bytes(),
     ]
     .concat())
 }
@@ -50,7 +50,7 @@ fn key(password: &str, salt: &[u8]) -> Result<Key> {
 }
 fn seal(key: &Key, context: &str, secret: &[u8]) -> Result<Vec<u8>> {
     let mut nonce = [0u8; 24];
-    OsRng.try_fill_bytes(&mut nonce)?;
+    SysRng.try_fill_bytes(&mut nonce)?;
     let data = XChaCha20Poly1305::new((&**key).into())
         .encrypt(
             (&nonce).into(),
