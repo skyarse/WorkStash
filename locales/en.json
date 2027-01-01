@@ -720,6 +720,7 @@
   "bk.verified": "Automatic backup verified",
   "bk.ok": "Test restore passed · {size} MiB · {path}",
   "bk.error": "Backup or verification failed",
+  "bk.clock": "A backup is dated in the future. Check the system clock. Cleanup is paused.",
   "bk.changed": "File changed. Cleanup stopped.",
   "kr.new": "WorkStash · New note",
   "kr.enable": "Search titles via KRunner",

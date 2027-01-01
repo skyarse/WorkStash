@@ -141,9 +141,15 @@ fn process(
         vec![]
     };
     records.sort_by_key(|r| r.day);
-    let latest = records.iter().rfind(|r| r.owner == owner);
-    let path = if check_only || latest.is_some_and(|r| r.day == day && r.path(folder).is_file()) {
-        let r = latest.context(msg("bk.none"))?;
+    let owned = || records.iter().rev().filter(|r| r.owner == owner);
+    let latest = owned().next();
+    let clock_back = !check_only && latest.is_some_and(|r| r.day > day);
+    let existing = if check_only {
+        Some(latest.context(msg("bk.none"))?)
+    } else {
+        owned().find(|r| r.day == day && r.path(folder).is_file())
+    };
+    let path = if let Some(r) = existing {
         let path = r.path(folder);
         verify(&path, Some(r.digest))?;
         source.verify()?;
@@ -162,25 +168,33 @@ fn process(
         records.push(r);
         records.sort_by_key(|r| r.day);
         write_atomic(index, &serde_json::to_vec(&records)?)?;
-        let keep = retained(&records, &owner, p);
-        let mut saved = vec![];
-        for r in records {
-            let file = r.path(folder);
-            if r.owner != owner || keep.contains(&r.day) {
-                saved.push(r);
-                continue;
+        // A future receipt would evict the archive just created after a clock correction.
+        if !clock_back {
+            let keep = retained(&records, &owner, p);
+            let mut saved = vec![];
+            for r in records {
+                let file = r.path(folder);
+                if r.owner != owner || keep.contains(&r.day) {
+                    saved.push(r);
+                    continue;
+                }
+                if !file.try_exists()? {
+                    continue;
+                }
+                ensure!(digest(&file)? == r.digest, msg("bk.changed"));
+                source.verify()?;
+                fs::remove_file(file)?;
             }
-            if !file.try_exists()? {
-                continue;
-            }
-            ensure!(digest(&file)? == r.digest, msg("bk.changed"));
-            source.verify()?;
-            fs::remove_file(file)?;
+            write_atomic(index, &serde_json::to_vec(&saved)?)?;
         }
-        write_atomic(index, &serde_json::to_vec(&saved)?)?;
         path
     };
-    verified_message(&path)
+    let mut status = verified_message(&path)?;
+    if clock_back {
+        status.push(' ');
+        status.push_str(msg("bk.clock"));
+    }
+    Ok(status)
 }
 
 fn verified_message(path: &Path) -> Result<String> {
@@ -287,6 +301,45 @@ mod tests {
         fs::write(&path, &original[..original.len() - 1])?;
         assert!(check_manual(&path).is_err());
         assert_eq!(fs::read(&path)?, original[..original.len() - 1]);
+        Ok(())
+    }
+
+    #[test]
+    fn reversed_clock_keeps_the_fresh_archive_until_rotation_can_resume() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = Library::open(tmp.path())?.source;
+        let folder = tmp.path().join("auto");
+        fs::create_dir(&folder)?;
+        let policy = Policy {
+            daily: 1,
+            weekly: 0,
+            monthly: 0,
+        };
+        let index = tmp.path().join("records");
+        let run = |day| process(&root, &folder, policy, &index, day, false);
+
+        run(20002)?;
+        let status = run(20001)?;
+        assert!(status.contains(msg("bk.clock")));
+        let records: Vec<Receipt> = serde_json::from_slice(&fs::read(&index)?)?;
+        assert_eq!(
+            records.iter().map(|r| r.day).collect::<Vec<_>>(),
+            [20001, 20002]
+        );
+        for r in &records {
+            verify(&r.path(&folder), Some(r.digest))?;
+        }
+        let before = fs::read(&index)?;
+        run(20001)?;
+        assert_eq!(fs::read(&index)?, before);
+        assert_eq!(fs::read_dir(&folder)?.count(), 2);
+
+        run(20003)?;
+        let records: Vec<Receipt> = serde_json::from_slice(&fs::read(&index)?)?;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].day, 20003);
+        assert_eq!(fs::read_dir(&folder)?.count(), 1);
+        verify(&records[0].path(&folder), Some(records[0].digest))?;
         Ok(())
     }
 
