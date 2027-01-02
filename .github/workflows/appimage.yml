@@ -21,11 +21,13 @@ jobs:
     outputs:
       tag: ${{ steps.package.outputs.tag }}
       version: ${{ steps.package.outputs.version }}
+      publish: ${{ steps.plan.outputs.publish }}
     steps:
       - name: Check out source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: ${{ github.ref == 'refs/heads/main' && '0' || '1' }}
 
       - name: Install build and smoke-test dependencies
         run: |
@@ -116,6 +118,28 @@ jobs:
           (cd dist && sha256sum WorkStash-x86_64.AppImage WorkStash-x86_64.AppImage.zsync > SHA256SUMS)
           printf 'tag=v%s\nversion=%s\n' "$version" "$version" >> "$GITHUB_OUTPUT"
 
+      - name: Check whether this version was already tagged on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+          TAG: ${{ steps.package.outputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          publish=true
+          if [[ "$BEFORE" =~ ^[0-9a-f]{40}$ && "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] &&
+             git show-ref --verify --quiet "refs/tags/$TAG" &&
+             git merge-base --is-ancestor "refs/tags/$TAG" "$BEFORE" &&
+             git merge-base --is-ancestor "$BEFORE" "$GITHUB_SHA"; then
+            previous=$(git show "$BEFORE:Cargo.toml" | python3 -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["package"]["version"])')
+            if [[ "v$previous" == "$TAG" ]]; then
+              echo "Skipping publication because $TAG was already tagged on main before this push."
+              publish=false
+            fi
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
       - name: Package and verify Flatpak
         shell: bash
         run: |
@@ -171,7 +195,7 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@174745a0f540424747676ab57584236d6b623a5f # v1.1.0
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@7cc365c77dd654e740cdff53b854055780722b17
     with:
       title: Trivy pre-release scan (${{ github.ref_name }})
       appimage-artifact: WorkStash-x86_64-AppImage
@@ -179,7 +203,7 @@ jobs:
       sarif-category: workstash
 
   release:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.appimage.outputs.publish == 'true'
     needs: [appimage, security]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
@@ -195,41 +219,20 @@ jobs:
           name: WorkStash-x86_64-AppImage
           path: dist
 
-      - name: Publish GitHub Release
-        shell: bash
-        working-directory: dist
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ needs.appimage.outputs.tag }}
-          RELEASE_VERSION: ${{ needs.appimage.outputs.version }}
-        run: |
-          set -euo pipefail
-          sha256sum --check SHA256SUMS
-          bundle="WorkStash-${RELEASE_VERSION}-x86_64.flatpak"
-          test -f "$bundle"
+      - name: Confirm the Trivy security check is current before publishing
+        uses: skyarse/ci-workflows/.github/actions/trivy@7cc365c77dd654e740cdff53b854055780722b17
+        with:
+          phase: publish
+          valid-until: ${{ needs.security.outputs.valid-until }}
+          digest: ${{ needs.security.outputs.digest }}
+          package-dirs: |
+            dist
 
-          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft' 2>/dev/null); then
-            if [[ "$draft" == 'false' ]]; then
-              echo "Release $RELEASE_TAG is already published."
-              exit 0
-            fi
-            echo "A draft release already exists for $RELEASE_TAG." >&2
-            exit 1
-          fi
-
-          tag_exists=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$RELEASE_TAG" |
-            jq -r --arg ref "refs/tags/$RELEASE_TAG" 'any(.[]; .ref == $ref)')
-          tag_options=(--target "$GITHUB_SHA")
-          if [[ "$tag_exists" == 'true' ]]; then
-            tagged_commit=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq '.sha')
-            if [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
-              echo "Tag $RELEASE_TAG points to a different commit." >&2
-              exit 1
-            fi
-            tag_options=(--verify-tag)
-          fi
-
-          gh release create "$RELEASE_TAG" "${tag_options[@]}" \
-            --title "WorkStash $RELEASE_TAG" --generate-notes \
-            WorkStash-x86_64.AppImage WorkStash-x86_64.AppImage.zsync "$bundle" SHA256SUMS
+      - name: Publish and verify GitHub Release
+        uses: skyarse/ci-workflows/.github/actions/publish-release@201fddcf4e87ae26c471775153b485bbdbf73ffd
+        with:
+          target-sha: ${{ github.sha }}
+          version: ${{ needs.appimage.outputs.version }}
+          tag: ${{ needs.appimage.outputs.tag }}
+          valid-until: ${{ needs.security.outputs.valid-until }}
+          digest: ${{ needs.security.outputs.digest }}
