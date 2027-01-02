@@ -195,7 +195,7 @@ jobs:
     permissions:
       contents: read
       security-events: write
-    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@7cc365c77dd654e740cdff53b854055780722b17
+    uses: skyarse/ci-workflows/.github/workflows/trivy.yml@d46b91cd7b1bcbd0db7476f2113a5d636cb97352
     with:
       title: Trivy pre-release scan (${{ github.ref_name }})
       appimage-artifact: WorkStash-x86_64-AppImage
@@ -220,7 +220,7 @@ jobs:
           path: dist
 
       - name: Confirm the Trivy security check is current before publishing
-        uses: skyarse/ci-workflows/.github/actions/trivy@7cc365c77dd654e740cdff53b854055780722b17
+        uses: skyarse/ci-workflows/.github/actions/trivy@d46b91cd7b1bcbd0db7476f2113a5d636cb97352
         with:
           phase: publish
           valid-until: ${{ needs.security.outputs.valid-until }}
